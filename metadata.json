@@ -1,0 +1,6 @@
+{
+  "name": "ForgePal",
+  "description": "Offline-first local AI assistant architecture with hardware telemetry, curated GGUF catalog, and opt-in governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

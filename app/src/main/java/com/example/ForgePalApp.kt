@@ -1,0 +1,179 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import com.example.core.hardware.DeviceHardwareProfiler
+import com.example.data.local.ForgePalDatabase
+import com.example.data.repository.AuditLogRepository
+import com.example.data.repository.ChatRepository
+import com.example.data.repository.ModelCatalogRepository
+import com.example.data.repository.ModelStorageManager
+import com.example.data.repository.PersonaRepository
+import com.example.data.repository.PolicyRuleRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+    val database: ForgePalDatabase = ForgePalDatabase.getInstance(appContext)
+    val modelCatalogRepository = ModelCatalogRepository(database.modelDao())
+    val hfUrlResolver = com.example.data.remote.HuggingFaceUrlResolver()
+    val personaRepository = PersonaRepository(database.personaDao())
+    val chatRepository = ChatRepository(database.chatDao())
+    val auditLogRepository = AuditLogRepository(database.auditLogDao())
+    val modelStorageManager = ModelStorageManager(
+        context = appContext,
+        catalogRepository = modelCatalogRepository,
+        auditLogRepository = auditLogRepository,
+    )
+    val hardwareProfiler = DeviceHardwareProfiler(
+        context = appContext,
+        modelsDirectoryProvider = { modelStorageManager.modelsDirectory },
+    )
+    val localLlamaEngine = com.example.core.inference.LocalLlamaEngine(
+        hardwareProfiler = { hardwareProfiler.captureProfile() },
+    )
+    val credentialStore = com.example.core.security.ApiCredentialStore(context = appContext)
+    val cloudEngine = com.example.core.inference.OpenRouterCloudEngine(
+        profileProvider = { credentialStore.getActiveProfile() },
+    )
+    private val selectionPrefs = appContext.getSharedPreferences(PREFS_SELECTION, Context.MODE_PRIVATE)
+
+    var lastUsedPersonaId: String?
+        get() = selectionPrefs.getString(KEY_LAST_PERSONA_ID, null)?.takeIf { it.isNotBlank() }
+        set(value) { selectionPrefs.edit().putString(KEY_LAST_PERSONA_ID, value).apply() }
+
+    var lastUsedLocalModelId: String?
+        get() = selectionPrefs.getString(KEY_LAST_LOCAL_MODEL_ID, null)?.takeIf { it.isNotBlank() }
+        set(value) { selectionPrefs.edit().putString(KEY_LAST_LOCAL_MODEL_ID, value).apply() }
+
+    var lastUsedCloudProfileId: String?
+        get() = selectionPrefs.getString(KEY_LAST_CLOUD_PROFILE_ID, null)?.takeIf { it.isNotBlank() }
+        set(value) { selectionPrefs.edit().putString(KEY_LAST_CLOUD_PROFILE_ID, value).apply() }
+
+    var lastUsedProvider: String?
+        get() = selectionPrefs.getString(KEY_LAST_PROVIDER, null)?.takeIf { it.isNotBlank() }
+        set(value) { selectionPrefs.edit().putString(KEY_LAST_PROVIDER, value).apply() }
+
+    val providerRouter = com.example.core.inference.ModelProviderRouter(
+        localEngine = localLlamaEngine,
+        cloudEngine = cloudEngine,
+        credentialStore = credentialStore,
+        auditLogRepository = auditLogRepository,
+        localModelResolver = { persona ->
+            val models = modelCatalogRepository.models.first()
+            val dir = modelStorageManager.modelsDirectory
+            fun fileFor(model: com.example.data.local.entity.ModelEntity): java.io.File? =
+                java.io.File(dir, com.example.data.worker.ModelDownloadWorker.sanitizeFileName(model.fileName))
+                    .takeIf { it.exists() && it.isFile && it.length() > 0L }
+
+            val preferredId = persona.modelId ?: lastUsedLocalModelId
+            if (!preferredId.isNullOrBlank()) {
+                models.firstOrNull { it.id == preferredId }?.let(::fileFor)
+            } else {
+                lastUsedLocalModelId?.let { id -> models.firstOrNull { it.id == id }?.let(::fileFor) }
+                    ?: models.firstOrNull { it.status == com.example.data.local.entity.ModelStatus.READY }
+                        ?.let(::fileFor)
+                    ?: models.firstNotNullOfOrNull(::fileFor)
+            }
+        },
+    )
+    @Volatile
+    var selectedPersonaId: String? = lastUsedPersonaId
+
+    val workspaceDirectory: java.io.File = java.io.File(appContext.filesDir, "forgepal_workspace").apply {
+        if (!exists()) mkdirs()
+    }
+    val gitHubCredentialStore = com.example.core.github.GitHubCredentialStore(context = appContext)
+    val gitHubPushClient = com.example.core.github.GitHubPushClient(workspaceRoot = workspaceDirectory)
+    val policyRuleRepository = PolicyRuleRepository(database.policyRuleDao())
+    val toolRegistry = com.example.core.governance.ToolRegistry(
+        listOf(
+            com.example.core.governance.CalculatorTool(),
+            com.example.core.governance.WebSearchTool(),
+            com.example.core.governance.LocalFileReadWriteTool(appContext),
+            com.example.core.governance.HttpWebhookTool(),
+            com.example.core.governance.DeviceClipboardTool(appContext),
+            com.example.core.github.GitHubPushTool(gitHubCredentialStore, gitHubPushClient),
+        ),
+    )
+    val forgeGateInterceptor = com.example.core.governance.ForgeGateInterceptor(
+        toolRegistry = toolRegistry,
+        policyRuleRepository = policyRuleRepository,
+        auditLogRepository = auditLogRepository,
+        localEngine = localLlamaEngine,
+        cloudEngine = cloudEngine,
+    )
+    val voiceSessionManager = com.example.core.voice.VoiceSessionManager(
+        context = appContext,
+        providerRouter = providerRouter,
+        forgeGateInterceptor = forgeGateInterceptor,
+        enablePlatformSttFallback = true,
+    )
+    val voicePackManager = com.example.core.voice.VoicePackManager(
+        context = appContext,
+        onDownloadError = { msg -> modelStorageManager.emitDownloadError(msg) },
+    )
+    val localApiServer = com.example.core.server.LocalApiServer(
+        context = appContext,
+        modelsProvider = { modelCatalogRepository.models.first() },
+        activePersonaProvider = {
+            val all = personaRepository.personas.first()
+            val sel = selectedPersonaId
+            all.firstOrNull { it.id == sel } ?: all.firstOrNull()
+        },
+        providerRouter = providerRouter,
+        forgeGateInterceptor = forgeGateInterceptor,
+        toolRegistry = toolRegistry,
+    )
+
+    private val theForgeLazy = lazy {
+        com.chumpautomation.forgepal.theforge.TheForgeModule(
+            context = appContext,
+            localLlamaEngine = localLlamaEngine,
+            modelCatalogRepository = modelCatalogRepository,
+            modelStorageManager = modelStorageManager,
+            gitHubCredentialStore = gitHubCredentialStore,
+        )
+    }
+
+    val theForge: com.chumpautomation.forgepal.theforge.TheForgeModule
+        get() = theForgeLazy.value
+
+    fun teardownTheForgeIfInitialized() {
+        if (theForgeLazy.isInitialized()) {
+            theForgeLazy.value.teardownOnShutdown()
+        }
+    }
+
+    companion object {
+        private const val PREFS_SELECTION = "forgepal_selection"
+        private const val KEY_LAST_PERSONA_ID = "last_used_persona_id"
+        private const val KEY_LAST_LOCAL_MODEL_ID = "last_used_local_model_id"
+        private const val KEY_LAST_CLOUD_PROFILE_ID = "last_used_cloud_profile_id"
+        private const val KEY_LAST_PROVIDER = "last_used_provider"
+    }
+}
+
+class ForgePalApp : Application() {
+    lateinit var container: AppContainer
+        private set
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onCreate() {
+        super.onCreate()
+        com.example.core.diagnostics.CrashReporter.install(this)
+        com.example.data.worker.ModelDownloadWorker.createNotificationChannel(this)
+        com.example.core.voice.VoiceSessionService.createNotificationChannel(this)
+        container = AppContainer(this)
+        appScope.launch {
+            container.modelCatalogRepository.ensureDefaultCatalogSeeded()
+            container.personaRepository.ensureDefaultPersonasSeeded()
+            container.policyRuleRepository.ensureDefaultRulesSeeded()
+        }
+    }
+}

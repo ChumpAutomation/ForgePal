@@ -1,0 +1,191 @@
+=== ForgePal Diagnostic Event ===
+Kind: NON_FATAL (llama.load_failed)
+Time (UTC): 2026-12-20T19:40:24.582Z
+Message: Failed to load Qwen_Qwen3.5-0.8B-Q4_K_M.gguf: 12-20 14:40:24.341 E/llama   (20574): llama_model_load: error loading model: missing tensor 'blk.24.ssm_conv1d.weight' | 12-20 14:40:24.341 E/llama   (20574): llama_model_load_from_file_impl: failed to load model
+
+App: com.aistudio.forgepal.xkmrqv v13.0 (code=13)
+Device: samsung SM-S938U (pa3q)
+Android: 17 (SDK 37)
+ABIs: arm64-v8a
+CPU Cores: 8
+CPU Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp flagm2 frint i8mm bf16 rng bti ecv afp rpres
+JVM Heap: 26 MB / 256 MB
+
+--- Stack Trace ---
+java.lang.IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason
+	at org.nehuatl.llamacpp.LlamaContext.<init>(LLamaContext.kt:129)
+	at com.example.core.inference.LlamaJniBridge.loadModel(LlamaJniBridge.kt:162)
+	at com.example.core.inference.LocalLlamaEngine$loadModel$3.invokeSuspend(LocalLlamaEngine.kt:78)
+	at kotlin.coroutines.jvm.internal.BaseContinuationImpl.resumeWith(ContinuationImpl.kt:34)
+	at kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:100)
+	at kotlinx.coroutines.internal.LimitedDispatcher$Worker.run(LimitedDispatcher.kt:124)
+	at kotlinx.coroutines.scheduling.TaskImpl.run(Tasks.kt:89)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler.runSafely(CoroutineScheduler.kt:586)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.executeTask(CoroutineScheduler.kt:820)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.runWorker(CoroutineScheduler.kt:717)
+	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.run(CoroutineScheduler.kt:704)
+
+
+--- Native Logcat (llama / RNLlama / ggml) ---
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ssm_a
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ssm_beta.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ssm_alpha.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ssm_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ssm_out.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ffn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ffn_down.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.18.ffn_up.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.post_attention_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_q.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_k.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_v.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_output.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_q_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.attn_k_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.ffn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.ffn_down.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.19.ffn_up.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.attn_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.post_attention_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.attn_qkv.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.attn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_conv1d.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_dt.bias
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_a
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_beta.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_alpha.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ssm_out.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ffn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ffn_down.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.20.ffn_up.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.attn_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.post_attention_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.attn_qkv.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.attn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_conv1d.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_dt.bias
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_a
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_beta.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_alpha.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ssm_out.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ffn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ffn_down.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.21.ffn_up.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.attn_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.post_attention_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.attn_qkv.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.attn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_conv1d.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_dt.bias
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_a
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_beta.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_alpha.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ssm_out.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ffn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ffn_down.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.22.ffn_up.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.post_attention_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_q.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_k.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_v.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_output.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_q_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.attn_k_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.ffn_gate.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.ffn_down.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.23.ffn_up.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.24.attn_norm.weight
+12-20 14:40:24.337 D/llama   (20574): create_tensor: loading tensor blk.24.post_attention_norm.weight
+12-20 14:40:24.341 E/llama   (20574): llama_model_load: error loading model: missing tensor 'blk.24.ssm_conv1d.weight'
+12-20 14:40:24.341 E/llama   (20574): llama_model_load_from_file_impl: failed to load model
+12-20 14:40:24.407 E/RNLlama (20574): loadModel:240 unable to load model (fd-based load): llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason
+12-20 14:40:24.407 E/RNLlama (20574): loadModel:243 hint: enable native logging to see the real cause; params.n_ctx=4096, n_batch=256, n_gpu_layers=0, use_mmap=1
+12-20 14:40:24.407 W/RNLLAMA_ANDROID_JNI(20574): loadModel failed: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason
+12-20 14:40:24.409 W/ForgePalLlama(20574): Init attempt (use_mmap=true, n_ctx=4096, ms=863) failed for Qwen_Qwen3.5-0.8B-Q4_K_M.gguf: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason
+
+--- Recent Breadcrumbs ---
+2026-12-20T19:11:41.121Z [main] chat.send provider=LOCAL model=qwen35-0.8b-q4km ctx=4096 gov=OFF promptChars=5
+2026-12-20T19:11:41.182Z [DefaultDispatcher-worker-3] llama.load.start file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 reqCtx=4096
+2026-12-20T19:11:41.185Z [DefaultDispatcher-worker-3] llama.gguf.ok file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf v=3 tensors=335 arch=qwen35 ctx=4096
+2026-12-20T19:11:41.185Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=false fd=115 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:11:42.166Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=false
+2026-12-20T19:11:42.166Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=false ctx=4096 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:11:42.169Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=true fd=115 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:11:43.016Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=true
+2026-12-20T19:11:43.017Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=true ctx=4096 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:11:43.019Z [DefaultDispatcher-worker-3] warn.llama.load_failed Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:12:07.381Z [main] chat.send provider=LOCAL model=qwen35-0.8b-q4km ctx=4096 gov=OFF promptChars=2
+2026-12-20T19:12:07.441Z [DefaultDispatcher-worker-3] llama.load.start file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 reqCtx=4096
+2026-12-20T19:12:07.444Z [DefaultDispatcher-worker-3] llama.gguf.ok file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf v=3 tensors=335 arch=qwen35 ctx=4096
+2026-12-20T19:12:07.444Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=false fd=116 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:12:08.463Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=false
+2026-12-20T19:12:08.463Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=false ctx=4096 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:12:08.466Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=true fd=116 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:12:09.329Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=true
+2026-12-20T19:12:09.329Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=true ctx=4096 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:12:09.330Z [DefaultDispatcher-worker-3] warn.llama.load_failed Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:12:13.690Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:21:20.547Z [main] app.start v=13.0(13) pid=20574 abi=arm64-v8a
+2026-12-20T19:21:37.968Z [main] chat.send provider=LOCAL model=qwen35-0.8b-q4km ctx=4096 gov=OFF promptChars=2
+2026-12-20T19:21:38.027Z [DefaultDispatcher-worker-3] llama.load.start file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 reqCtx=4096
+2026-12-20T19:21:38.030Z [DefaultDispatcher-worker-3] llama.gguf.ok file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf v=3 tensors=335 arch=qwen35 ctx=4096
+2026-12-20T19:21:38.031Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=false fd=116 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:21:38.922Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=false ms=891
+2026-12-20T19:21:38.923Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=false ctx=4096 ms=891 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:21:38.925Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=true fd=116 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:21:39.793Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=true ms=868
+2026-12-20T19:21:39.794Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=true ctx=4096 ms=868 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:21:39.992Z [DefaultDispatcher-worker-3] warn.llama.load_failed Failed to load Qwen_Qwen3.5-0.8B-Q4_K_M.gguf: 12-20 14:21:39.729 E/llama   (20574): llama_model_load: error loading model: missing tensor 'blk.24.ssm_conv1d.weight' | 12-20 14:21:39.729 E/llama   (20574): llama_model_load_from_file_impl: failed to load model [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:22:00.255Z [main] chat.send provider=LOCAL model=qwen35-0.8b-q4km ctx=4096 gov=OFF promptChars=2
+2026-12-20T19:22:00.296Z [DefaultDispatcher-worker-3] llama.load.start file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 reqCtx=4096
+2026-12-20T19:22:00.297Z [DefaultDispatcher-worker-3] llama.gguf.ok file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf v=3 tensors=335 arch=qwen35 ctx=4096
+2026-12-20T19:22:00.297Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=false fd=119 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:22:01.172Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=false ms=874
+2026-12-20T19:22:01.172Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=false ctx=4096 ms=874 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:22:01.175Z [DefaultDispatcher-worker-3] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=true fd=119 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:22:02.050Z [DefaultDispatcher-worker-3] native.exit LlamaContext.init.fail mmap=true ms=875
+2026-12-20T19:22:02.051Z [DefaultDispatcher-worker-3] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=true ctx=4096 ms=875 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:22:02.285Z [DefaultDispatcher-worker-3] warn.llama.load_failed Failed to load Qwen_Qwen3.5-0.8B-Q4_K_M.gguf: 12-20 14:22:01.985 E/llama   (20574): llama_model_load: error loading model: missing tensor 'blk.24.ssm_conv1d.weight' | 12-20 14:22:01.985 E/llama   (20574): llama_model_load_from_file_impl: failed to load model [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:22:11.681Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:22:30.638Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:23:17.462Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:27:46.674Z [main] chat.send provider=LOCAL model=qwen35-0.8b-q4km ctx=4096 gov=OFF promptChars=2
+2026-12-20T19:27:46.723Z [DefaultDispatcher-worker-2] llama.load.start file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 reqCtx=4096
+2026-12-20T19:27:46.725Z [DefaultDispatcher-worker-2] llama.gguf.ok file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf v=3 tensors=335 arch=qwen35 ctx=4096
+2026-12-20T19:27:46.726Z [DefaultDispatcher-worker-2] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=false fd=146 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:27:47.769Z [DefaultDispatcher-worker-2] native.exit LlamaContext.init.fail mmap=false ms=1043
+2026-12-20T19:27:47.769Z [DefaultDispatcher-worker-2] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=false ctx=4096 ms=1043 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:27:47.770Z [DefaultDispatcher-worker-2] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=true fd=177 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:27:48.629Z [DefaultDispatcher-worker-2] native.exit LlamaContext.init.fail mmap=true ms=858
+2026-12-20T19:27:48.629Z [DefaultDispatcher-worker-2] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=true ctx=4096 ms=858 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:27:48.851Z [DefaultDispatcher-worker-2] warn.llama.load_failed Failed to load Qwen_Qwen3.5-0.8B-Q4_K_M.gguf: 12-20 14:27:48.564 E/llama   (20574): llama_model_load: error loading model: missing tensor 'blk.24.ssm_conv1d.weight' | 12-20 14:27:48.564 E/llama   (20574): llama_model_load_from_file_impl: failed to load model [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:27:53.446Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:29:57.225Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:32:20.733Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:35:22.005Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:36:22.116Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:37:57.428Z [main] app.low_memory_trim streaming=false
+2026-12-20T19:39:16.693Z [main] chat.send provider=LOCAL model=custom-0f48b11e ctx=4096 gov=OFF promptChars=2
+2026-12-20T19:39:16.736Z [DefaultDispatcher-worker-4] llama.load.start file=Phi-3.5-mini-instruct-Q4_K_M.gguf bytes=2393232672 reqCtx=4096
+2026-12-20T19:39:16.737Z [DefaultDispatcher-worker-4] llama.gguf.ok file=Phi-3.5-mini-instruct-Q4_K_M.gguf v=3 tensors=197 arch=phi3 ctx=4096
+2026-12-20T19:39:16.738Z [DefaultDispatcher-worker-4] native.enter LlamaContext.init file=Phi-3.5-mini-instruct-Q4_K_M.gguf bytes=2393232672 arch=phi3 ctx=4096 batch=256 mmap=false fd=141 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:39:20.202Z [DefaultDispatcher-worker-4] native.exit LlamaContext.init.ok mmap=false ms=3463
+2026-12-20T19:39:20.204Z [DefaultDispatcher-worker-4] native.enter LlamaContext.completion file=Phi-3.5-mini-instruct-Q4_K_M.gguf arch=phi3 promptChars=1943 nPredict=2048 temp=0.30 grammar=false ctx=4096
+2026-12-20T19:39:29.891Z [DefaultDispatcher-worker-4] native.exit LlamaContext.completion.done tokens=17
+2026-12-20T19:39:29.900Z [DefaultDispatcher-worker-4] native.enter LlamaContext.completion file=Phi-3.5-mini-instruct-Q4_K_M.gguf arch=phi3 promptChars=753 nPredict=1024 temp=0.30 grammar=false ctx=4096
+2026-12-20T19:39:38.549Z [DefaultDispatcher-worker-4] native.exit LlamaContext.completion.done tokens=74
+2026-12-20T19:40:22.253Z [main] chat.send provider=LOCAL model=qwen35-0.8b-q4km ctx=4096 gov=OFF promptChars=2
+2026-12-20T19:40:22.286Z [DefaultDispatcher-worker-4] llama.load.start file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 reqCtx=4096
+2026-12-20T19:40:22.287Z [DefaultDispatcher-worker-4] llama.gguf.ok file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf v=3 tensors=335 arch=qwen35 ctx=4096
+2026-12-20T19:40:22.632Z [DefaultDispatcher-worker-4] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=false fd=141 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:40:23.542Z [DefaultDispatcher-worker-4] native.exit LlamaContext.init.fail mmap=false ms=910
+2026-12-20T19:40:23.543Z [DefaultDispatcher-worker-4] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=false ctx=4096 ms=910 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:40:23.544Z [DefaultDispatcher-worker-4] native.enter LlamaContext.init file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf bytes=579615840 arch=qwen35 ctx=4096 batch=256 mmap=true fd=141 so=librnllama_v8_2_dotprod_i8mm.so
+2026-12-20T19:40:24.407Z [DefaultDispatcher-worker-4] native.exit LlamaContext.init.fail mmap=true ms=863
+2026-12-20T19:40:24.407Z [DefaultDispatcher-worker-4] warn.llama.init_fail file=Qwen_Qwen3.5-0.8B-Q4_K_M.gguf mmap=true ctx=4096 ms=863 msg=Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama') for the exact reason [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']
+2026-12-20T19:40:24.582Z [DefaultDispatcher-worker-4] warn.llama.load_failed Failed to load Qwen_Qwen3.5-0.8B-Q4_K_M.gguf: 12-20 14:40:24.341 E/llama   (20574): llama_model_load: error loading model: missing tensor 'blk.24.ssm_conv1d.weight' | 12-20 14:40:24.341 E/llama   (20574): llama_model_load_from_file_impl: failed to load model [IllegalStateException: Failed to initialize llama context: llama_model_load_from_file failed: see preceding llama.cpp native log lines (set the log callback / check logcat tag 'llama']

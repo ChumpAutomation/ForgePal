@@ -2,12 +2,210 @@ package com.chumpautomation.forgepal.theforge.compiler
 
 import android.app.Service
 import android.content.Intent
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Isolated compiler service hosted in android:process=":compiler".
- * Full Messenger IPC and 5-stage pipeline wiring land in Tasks 7 and 8.
+ * Dedicated `:compiler` process Service isolating heavy compilation memory spikes
+ * from the main ForgePal UI process.
  */
 class ApkCompilerService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val isBuilding = AtomicBoolean(false)
+    private val activeBuildId = AtomicReference<String?>(null)
+    private val activeJob = AtomicReference<Job?>(null)
+    private val isBound = AtomicBoolean(false)
+
+    private val idleStopRunnable = Runnable {
+        if (!isBound.get() && !isBuilding.get()) {
+            stopSelf()
+        }
+    }
+
+    private val incomingHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            val replyTo = msg.replyTo
+            when (msg.what) {
+                ApkCompilerProtocol.MSG_START_BUILD -> {
+                    val request = ApkCompilerProtocol.decodeStartBuild(msg.data)
+                    if (request == null) {
+                        sendResult(
+                            replyTo,
+                            CompilerBuildResult(
+                                buildId = "unknown",
+                                success = false,
+                                exitCode = -1,
+                                errorSummary = "Invalid compiler build request payload.",
+                            ),
+                        )
+                        return
+                    }
+                    startBuild(request, replyTo)
+                }
+                ApkCompilerProtocol.MSG_CANCEL_BUILD -> {
+                    val buildId = ApkCompilerProtocol.decodeBuildId(msg.data)
+                    if (buildId == null || buildId == activeBuildId.get()) {
+                        activeJob.getAndSet(null)?.cancel()
+                    }
+                }
+                ApkCompilerProtocol.MSG_CLEANUP -> {
+                    performCleanup()
+                }
+                else -> super.handleMessage(msg)
+            }
+        }
+    }
+
+    private val messenger = Messenger(incomingHandler)
+
+    override fun onBind(intent: Intent?): IBinder {
+        isBound.set(true)
+        mainHandler.removeCallbacks(idleStopRunnable)
+        return messenger.binder
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        isBound.set(false)
+        scheduleIdleStop()
+        return false
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(idleStopRunnable)
+        activeJob.getAndSet(null)?.cancel()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startBuild(request: CompilerBuildRequest, replyTo: Messenger?) {
+        if (!isBuilding.compareAndSet(false, true)) {
+            sendResult(
+                replyTo,
+                CompilerBuildResult(
+                    buildId = request.buildId,
+                    success = false,
+                    exitCode = -2,
+                    errorSummary = "Compiler service is busy running build '${activeBuildId.get().orEmpty()}'.",
+                ),
+            )
+            return
+        }
+        activeBuildId.set(request.buildId)
+        mainHandler.removeCallbacks(idleStopRunnable)
+
+        val job = serviceScope.launch {
+            try {
+                val executor = buildExecutorProvider?.invoke(this@ApkCompilerService)
+                    ?: defaultUnavailableExecutor()
+                val result = executor(
+                    request,
+                    { stageIdx, totalStages, stageName, message ->
+                        sendMessageSafe(
+                            replyTo,
+                            Message.obtain(null, ApkCompilerProtocol.MSG_STAGE_PROGRESS).apply {
+                                data = ApkCompilerProtocol.encodeStageProgress(
+                                    request.buildId,
+                                    stageIdx,
+                                    totalStages,
+                                    stageName,
+                                    message,
+                                )
+                            },
+                        )
+                    },
+                    { line, isErr ->
+                        sendMessageSafe(
+                            replyTo,
+                            Message.obtain(null, ApkCompilerProtocol.MSG_LOG_LINE).apply {
+                                data = ApkCompilerProtocol.encodeLogLine(request.buildId, line, isErr)
+                            },
+                        )
+                    },
+                )
+                sendResult(replyTo, result)
+            } catch (t: Throwable) {
+                sendResult(
+                    replyTo,
+                    CompilerBuildResult(
+                        buildId = request.buildId,
+                        success = false,
+                        exitCode = -1,
+                        errorSummary = t.message ?: t.javaClass.simpleName,
+                        rawLog = t.stackTraceToString().take(4000),
+                    ),
+                )
+            } finally {
+                activeBuildId.set(null)
+                activeJob.set(null)
+                isBuilding.set(false)
+                performCleanup()
+                if (!isBound.get()) scheduleIdleStop()
+            }
+        }
+        activeJob.set(job)
+    }
+
+    private fun performCleanup() {
+        runCatching {
+            val tmpDir = File(cacheDir, COMPILER_TMP_DIR)
+            if (tmpDir.exists()) tmpDir.deleteRecursively()
+        }
+        System.gc()
+    }
+
+    private fun scheduleIdleStop() {
+        mainHandler.removeCallbacks(idleStopRunnable)
+        mainHandler.postDelayed(idleStopRunnable, IDLE_SELF_STOP_MS)
+    }
+
+    private fun sendResult(replyTo: Messenger?, result: CompilerBuildResult) {
+        sendMessageSafe(
+            replyTo,
+            Message.obtain(null, ApkCompilerProtocol.MSG_BUILD_RESULT).apply {
+                data = ApkCompilerProtocol.encodeBuildResult(result)
+            },
+        )
+    }
+
+    private fun sendMessageSafe(target: Messenger?, message: Message) {
+        if (target == null) return
+        runCatching { target.send(message) }
+    }
+
+    private fun defaultUnavailableExecutor(): CompilerBuildExecutor = { req, _, _ ->
+        CompilerBuildResult(
+            buildId = req.buildId,
+            success = false,
+            exitCode = -1,
+            errorSummary = "On-device compiler pipeline is not attached in this build.",
+        )
+    }
+
+    companion object {
+        const val COMPILER_TMP_DIR = "compiler_tmp"
+        const val IDLE_SELF_STOP_MS = 30_000L
+
+        @Volatile
+        var buildExecutorProvider: ((Service) -> CompilerBuildExecutor)? = null
+    }
 }
+
+typealias CompilerBuildExecutor = suspend (
+    request: CompilerBuildRequest,
+    onProgress: (stageIndex: Int, totalStages: Int, stageName: String, message: String) -> Unit,
+    onLogLine: (line: String, isError: Boolean) -> Unit,
+) -> CompilerBuildResult

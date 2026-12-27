@@ -46,6 +46,8 @@ biometric = "1.1.0"
 kotlinxSerialization = "1.8.1"
 securityCrypto = "1.1.0"
 llamacppKotlin = "0.5.3"
+apksig = "8.7.3"
+r8 = "8.7.18"
 
 
 [libraries]
@@ -107,6 +109,8 @@ androidx-biometric = { group = "androidx.biometric", name = "biometric", version
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
 llamacpp-kotlin = { group = "io.github.ljcamargo", name = "llamacpp-kotlin", version.ref = "llamacppKotlin" }
+android-tools-apksig = { group = "com.android.tools.build", name = "apksig", version.ref = "apksig" }
+android-tools-r8 = { group = "com.android.tools", name = "r8", version.ref = "r8" }
 
 
 [plugins]

@@ -2,6 +2,8 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.os.Build
+import java.io.File
 import com.example.core.hardware.DeviceHardwareProfiler
 import com.example.data.local.ForgePalDatabase
 import com.example.data.repository.AuditLogRepository
@@ -159,21 +161,50 @@ class AppContainer(context: Context) {
 }
 
 class ForgePalApp : Application() {
-    lateinit var container: AppContainer
-        private set
+    private var _container: AppContainer? = null
+    val container: AppContainer
+        get() = checkNotNull(_container) {
+            "AppContainer is unavailable in the isolated :compiler process."
+        }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         com.example.core.diagnostics.CrashReporter.install(this)
+        if (isCompilerProcess(this)) {
+            return
+        }
         com.example.data.worker.ModelDownloadWorker.createNotificationChannel(this)
         com.example.core.voice.VoiceSessionService.createNotificationChannel(this)
-        container = AppContainer(this)
+        val initialized = AppContainer(this)
+        _container = initialized
         appScope.launch {
-            container.modelCatalogRepository.ensureDefaultCatalogSeeded()
-            container.personaRepository.ensureDefaultPersonasSeeded()
-            container.policyRuleRepository.ensureDefaultRulesSeeded()
+            initialized.modelCatalogRepository.ensureDefaultCatalogSeeded()
+            initialized.personaRepository.ensureDefaultPersonasSeeded()
+            initialized.policyRuleRepository.ensureDefaultRulesSeeded()
         }
+    }
+
+    companion object {
+        const val COMPILER_PROCESS_SUFFIX = ":compiler"
+
+        fun currentProcessName(context: Context): String {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { Application.getProcessName() }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+            }
+            val cmdline = runCatching {
+                File("/proc/self/cmdline").readText(Charsets.UTF_8).trimEnd('\u0000').trim()
+            }.getOrNull()
+            return cmdline?.takeIf { it.isNotBlank() } ?: context.packageName
+        }
+
+        fun isCompilerProcessName(processName: String?): Boolean =
+            processName?.endsWith(COMPILER_PROCESS_SUFFIX) == true
+
+        fun isCompilerProcess(context: Context): Boolean =
+            isCompilerProcessName(currentProcessName(context))
     }
 }

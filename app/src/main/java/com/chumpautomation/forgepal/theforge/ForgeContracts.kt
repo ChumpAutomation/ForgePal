@@ -69,6 +69,10 @@ data class ForgeContract(
     val entryPointFile: String,
     val dependencies: List<ForgeDependencySpec> = emptyList(),
     val files: List<ForgeFileSpec> = emptyList(),
+    val minSdk: Int = 26,
+    val targetSdk: Int = 36,
+    val applicationId: String? = null,
+    val composeEnabled: Boolean = true,
 ) {
     fun fileForPath(relativePath: String): ForgeFileSpec? {
         val normalized = normalizeRelativePath(relativePath)
@@ -221,6 +225,12 @@ enum class ForgeCloudProvider {
 
 @Serializable
 enum class VerificationTransport {
+    @SerialName("ON_DEVICE_COMPILER")
+    ON_DEVICE_COMPILER,
+
+    @SerialName("BYO_REMOTE_SANDBOX")
+    BYO_REMOTE_SANDBOX,
+
     @SerialName("TERMUX_RUN_COMMAND")
     TERMUX_RUN_COMMAND,
 
@@ -260,6 +270,15 @@ data class CompilerErrorDiagnostic(
     val message: String,
     val rawLine: String,
 )
+
+typealias CompilerDiagnostic = CompilerErrorDiagnostic
+
+fun CompilerErrorDiagnostic.stableId(): String {
+    val key = "${ForgeContract.normalizeRelativePath(filePath)}|${line ?: -1}|${column ?: -1}|${severity.lowercase()}|${message.trim()}"
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(key.toByteArray(Charsets.UTF_8))
+    return digest.take(8).joinToString("") { "%02x".format(it) }
+}
 
 @Serializable
 data class ModelRouteTarget(

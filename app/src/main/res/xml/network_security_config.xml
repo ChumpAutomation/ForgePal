@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android <domain-config> XML does not support RFC1918 IP/CIDR wildcards (e.g. 192.168.x.y).
+  Cleartext is permitted at the OS socket layer solely so user-configured LAN OpenAI-compatible
+  nodes work on Android 9-16+. App-layer validators and OkHttp interceptors strictly enforce
+  HTTPS-only for all non-loopback, non-RFC1918, and non-.local hosts.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

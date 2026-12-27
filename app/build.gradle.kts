@@ -72,11 +72,18 @@ android {
     includeInBundle = true
   }
   packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
     resources {
       excludes += setOf(
         "META-INF/INDEX.LIST",
         "META-INF/DEPENDENCIES",
         "META-INF/io.netty.versions.properties",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/AL2.0",
+        "META-INF/LGPL2.1",
       )
     }
   }
@@ -143,6 +150,8 @@ dependencies {
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   implementation(libs.llamacpp.kotlin)
+  implementation(libs.android.tools.apksig)
+  implementation(libs.android.tools.r8)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

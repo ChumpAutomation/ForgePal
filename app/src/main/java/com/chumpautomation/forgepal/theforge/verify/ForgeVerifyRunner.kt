@@ -186,8 +186,11 @@ class ForgeVerifyRunner(
         contract: ForgeContract,
     ): VerifyOutcome {
         val gate = store.gateState.value
-        if (!gate.isEnabled || gate.disclaimerAcceptedVersion < 1) {
-            val msg = "AIR_GAP_BLOCKED: Enable Hybrid Mode and accept the disclaimer before dispatching GitHub Actions."
+        if (!gate.isEnabled ||
+            gate.disclaimerAcceptedVersion < 1 ||
+            gate.activeProvider == com.chumpautomation.forgepal.theforge.data.ForgeProvider.LOCAL_ONLY
+        ) {
+            val msg = "AIR_GAP_BLOCKED: Enable Hybrid Mode with a cloud provider before dispatching GitHub Actions."
             storage.saveBuildErrors(workspaceId, msg)
             return VerifyOutcome(
                 success = false,

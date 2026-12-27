@@ -106,7 +106,10 @@ class TheForgeModule(
         extraNote: String?,
     ): Result<String> {
         val gate = store.gateState.value
-        if (!gate.isEnabled || gate.disclaimerAcceptedVersion < 1) {
+        if (!gate.isEnabled ||
+            gate.disclaimerAcceptedVersion < 1 ||
+            gate.activeProvider == com.chumpautomation.forgepal.theforge.data.ForgeProvider.LOCAL_ONLY
+        ) {
             return Result.failure(IllegalStateException("AIR_GAP_BLOCKED"))
         }
         val config = gitHubCredentialStore.config.value

@@ -139,6 +139,8 @@ class AppContainer(context: Context) {
             modelCatalogRepository = modelCatalogRepository,
             modelStorageManager = modelStorageManager,
             gitHubCredentialStore = gitHubCredentialStore,
+            orchestratorDao = database.forgeOrchestratorDao(),
+            apiCredentialStore = credentialStore,
         )
     }
 

@@ -11,11 +11,13 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.chumpautomation.forgepal.theforge.faq.ForgeFaqEntryPoint
 import com.chumpautomation.forgepal.theforge.ui.TheForgeEntryPoint
 import com.example.R
 import kotlinx.serialization.Serializable
 
 const val ROUTE_THE_FORGE: String = TheForgeEntryPoint.ROUTE
+const val ROUTE_FORGE_FAQ: String = ForgeFaqEntryPoint.ROUTE
 
 sealed interface ForgePalRoute {
     @Serializable

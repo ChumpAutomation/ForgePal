@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Build
@@ -55,6 +56,9 @@ fun SettingsHubScreen(
     onOpenTheForge: () -> Unit = {},
     onToggleTheForge: (Boolean) -> Unit = {},
     onOpenDiagnostics: () -> Unit,
+    onOpenForgeFaq: () -> Unit = {},
+    byoSandboxSummary: String = "Not configured · On-device only",
+    onOpenByoSandbox: () -> Unit = {},
 ) {
     val semantic = ForgePalTheme.semanticColors
 
@@ -256,6 +260,30 @@ fun SettingsHubScreen(
                     accentContainer = if (crashReportCount > 0) semantic.incompatibleContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                     testTag = "settings_open_diagnostics",
                     onClick = onOpenDiagnostics,
+                )
+            }
+
+            item {
+                SettingsNavCard(
+                    title = "BYO Remote Cloud Sandbox",
+                    subtitle = byoSandboxSummary,
+                    icon = Icons.Filled.Cloud,
+                    accent = semantic.info,
+                    accentContainer = semantic.infoContainer,
+                    testTag = "settings_open_byo_sandbox",
+                    onClick = onOpenByoSandbox,
+                )
+            }
+
+            item {
+                SettingsNavCard(
+                    title = "Build-to-Deploy FAQ",
+                    subtitle = "Toolchain setup, error loop, signing, sideload, Play & BYO guide",
+                    icon = Icons.AutoMirrored.Filled.HelpOutline,
+                    accent = MaterialTheme.colorScheme.primary,
+                    accentContainer = MaterialTheme.colorScheme.primaryContainer,
+                    testTag = "settings_open_forge_faq",
+                    onClick = onOpenForgeFaq,
                 )
             }
         }

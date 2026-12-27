@@ -127,6 +127,20 @@ class ForgeOrchestrator(
         }
     }
 
+    fun updateRoleBackend(role: AgentRole, config: RoleBackendConfig) {
+        _state.update { current ->
+            current.copy(roleBackends = current.roleBackends + (role to config))
+        }
+    }
+
+    fun updateVerifyTransport(transport: VerifyTransport) {
+        _state.update { it.copy(verifyTransport = transport) }
+    }
+
+    fun updateSigningMode(mode: SigningMode) {
+        _state.update { it.copy(signingMode = mode) }
+    }
+
     suspend fun sendSelectedDiagnosticsToPatcher(
         runId: String,
         diagnosticIds: Set<String>,

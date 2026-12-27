@@ -72,8 +72,10 @@ import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.NavType
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.example.core.security.ApiProfile
 import com.example.core.security.ProviderPreset
 import com.example.core.server.LocalApiService
@@ -87,10 +89,15 @@ import com.example.ui.modelmanager.ForgePalViewModel
 import com.example.ui.modelmanager.ModelFilter
 import com.example.ui.modelmanager.ModelManagerScreen
 import com.chumpautomation.forgepal.theforge.TheForgeModule
+import com.chumpautomation.forgepal.theforge.faq.ForgeFaqEntryPoint
+import com.chumpautomation.forgepal.theforge.faq.ForgeFaqParser
+import com.chumpautomation.forgepal.theforge.faq.ForgeFaqScreen
+import com.chumpautomation.forgepal.theforge.sandbox.ByoSandboxSetupDialog
 import com.chumpautomation.forgepal.theforge.ui.TheForgeEntryPoint
 import com.chumpautomation.forgepal.theforge.ui.TheForgeScreen
 import com.example.ui.navigation.ForgePalRoute
 import com.example.ui.navigation.ForgePalTopLevelTab
+import com.example.ui.navigation.ROUTE_FORGE_FAQ
 import com.example.ui.navigation.ROUTE_THE_FORGE
 import com.example.ui.personas.AddPersonaDialog
 import com.example.ui.personas.PersonasScreen
@@ -179,8 +186,11 @@ private fun ForgePalRoot(
     val isVoiceApiRoute = currentDestination?.hasRoute(ForgePalRoute.VoiceApi::class) == true
     val isAuditRoute = currentDestination?.hasRoute(ForgePalRoute.Audit::class) == true
     val isTheForgeRoute = currentDestination?.route == ROUTE_THE_FORGE
-    val isSubRoute = isProvidersRoute || isVoiceApiRoute || isAuditRoute || isTheForgeRoute
+    val isForgeFaqRoute = currentDestination?.route?.startsWith(ROUTE_FORGE_FAQ) == true
+    val isSubRoute = isProvidersRoute || isVoiceApiRoute || isAuditRoute || isTheForgeRoute || isForgeFaqRoute
     val currentTopTab = activeTopLevelTab ?: ForgePalTopLevelTab.CHAT
+
+    var showByoSandboxDialog by remember { mutableStateOf(false) }
 
     fun navigateTopLevel(tab: ForgePalTopLevelTab) {
         navController.navigate(tab.route) {
@@ -308,7 +318,7 @@ private fun ForgePalRoot(
             containerColor = MaterialTheme.colorScheme.background,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
-                if (!isTheForgeRoute) {
+                if (!isTheForgeRoute && !isForgeFaqRoute) {
                     TopAppBar(
                     navigationIcon = {
                         if (isSubRoute) {
@@ -677,10 +687,17 @@ private fun ForgePalRoot(
                             val auditSummary = "${uiState.auditLogs.size} audit entries · Semantic judge ${if (uiState.gateConfig.semanticJudgeEnabled) "ON" else "OFF"}"
                             val theForge = remember { theForgeProvider() }
                             val forgeGateState by theForge.store.gateState.collectAsStateWithLifecycle()
-                            val forgeSummary = if (forgeGateState.isEnabled) {
-                                "HYBRID MODE ACTIVE · ${forgeGateState.activeProvider.name}"
+                            val byoCfg by theForge.byoSandboxStore.config.collectAsStateWithLifecycle()
+                            val byoSummary = if (byoCfg.isConfigured) {
+                                "Connected: ${byoCfg.displayName.ifBlank { byoCfg.serverUrl }}"
                             } else {
-                                "Dormant · Air-gapped (0 sockets)"
+                                "Not configured · On-device only"
+                            }
+                            val forgeSummary = when {
+                                !forgeGateState.isEnabled -> "Dormant · Air-gapped (0 sockets)"
+                                forgeGateState.activeProvider == com.chumpautomation.forgepal.theforge.data.ForgeProvider.LOCAL_ONLY ->
+                                    "LOCAL-ONLY MODE · Air-gapped"
+                                else -> "HYBRID MODE ACTIVE · ${forgeGateState.activeProvider.name}"
                             }
 
                             SettingsHubScreen(
@@ -717,6 +734,11 @@ private fun ForgePalRoot(
                                     crashDialogInitialTab = if (crashReports.isNotEmpty()) 0 else 1
                                     showCrashDialog = true
                                 },
+                                onOpenForgeFaq = {
+                                    navController.navigate(ForgeFaqEntryPoint.routeFor(null)) { launchSingleTop = true }
+                                },
+                                byoSandboxSummary = byoSummary,
+                                onOpenByoSandbox = { showByoSandboxDialog = true },
                             )
                         }
 
@@ -853,6 +875,43 @@ private fun ForgePalRoot(
                                         launchSingleTop = true
                                     }
                                 },
+                                orchestrator = theForge.orchestrator,
+                                toolchainManager = theForge.toolchainManager,
+                                byoSandboxStore = theForge.byoSandboxStore,
+                                byoSandboxClient = theForge.byoSandboxClient,
+                                releaseKeystoreStore = theForge.releaseKeystoreStore,
+                                zipExporter = theForge.zipExporter,
+                                onOpenFaq = { sectionId ->
+                                    navController.navigate(ForgeFaqEntryPoint.routeFor(sectionId)) {
+                                        launchSingleTop = true
+                                    }
+                                },
+                                onOpenByoSandbox = { showByoSandboxDialog = true },
+                            )
+                        }
+
+                        composable(
+                            route = "$ROUTE_FORGE_FAQ?${ForgeFaqEntryPoint.ARG_SECTION}={${ForgeFaqEntryPoint.ARG_SECTION}}",
+                            arguments = listOf(
+                                navArgument(ForgeFaqEntryPoint.ARG_SECTION) {
+                                    type = NavType.StringType
+                                    nullable = true
+                                    defaultValue = null
+                                },
+                            ),
+                        ) { entry ->
+                            val sectionArg = entry.arguments?.getString(ForgeFaqEntryPoint.ARG_SECTION)
+                            val faqSections = remember(context) {
+                                runCatching {
+                                    context.assets.open("faq_build_deploy.md")
+                                        .bufferedReader(Charsets.UTF_8)
+                                        .use { ForgeFaqParser.parse(it.readText()) }
+                                }.getOrDefault(emptyList())
+                            }
+                            ForgeFaqScreen(
+                                sections = faqSections,
+                                initialSectionId = sectionArg,
+                                onNavigateBack = { navController.navigateUp() },
                             )
                         }
                     }
@@ -980,6 +1039,33 @@ private fun ForgePalRoot(
             onDismiss = {
                 showCrashDialog = false
                 com.example.core.diagnostics.CrashReporter.dismissCrashBanner()
+            },
+        )
+    }
+
+    if (showByoSandboxDialog) {
+        val theForge = remember { theForgeProvider() }
+        val byoConfig by theForge.byoSandboxStore.config.collectAsStateWithLifecycle()
+        ByoSandboxSetupDialog(
+            initialConfig = byoConfig,
+            onDismiss = { showByoSandboxDialog = false },
+            onSave = { cfg ->
+                theForge.byoSandboxStore.save(
+                    serverUrl = cfg.serverUrl,
+                    apiToken = cfg.apiToken,
+                    displayName = cfg.displayName,
+                    allowHttpOnLan = cfg.allowHttpOnLan,
+                )
+            },
+            onClear = { theForge.byoSandboxStore.clear() },
+            onTestConnection = { url, token, allowLan ->
+                theForge.byoSandboxClient.checkHealth(url, token, allowLan)
+            },
+            onOpenHostGuideFaq = {
+                showByoSandboxDialog = false
+                navController.navigate(ForgeFaqEntryPoint.routeFor("byo-cloud-sandbox")) {
+                    launchSingleTop = true
+                }
             },
         )
     }

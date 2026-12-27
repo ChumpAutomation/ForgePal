@@ -27,9 +27,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Key
@@ -73,6 +78,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -85,17 +91,29 @@ import com.chumpautomation.forgepal.theforge.ForgeProjectType
 import com.chumpautomation.forgepal.theforge.ForgeWorkspacePaths
 import com.chumpautomation.forgepal.theforge.WorkspaceMeta
 import com.chumpautomation.forgepal.theforge.WorkspaceStatus
+import com.chumpautomation.forgepal.theforge.compiler.ApkInstallAction
+import com.chumpautomation.forgepal.theforge.compiler.ApkInstallHelper
+import com.chumpautomation.forgepal.theforge.compiler.CompilerToolchainManager
+import com.chumpautomation.forgepal.theforge.compiler.ForgeZipExporter
+import com.chumpautomation.forgepal.theforge.compiler.ReleaseKeystoreStore
+import com.chumpautomation.forgepal.theforge.compiler.ToolchainStatus
 import com.chumpautomation.forgepal.theforge.data.ForgeGateState
 import com.chumpautomation.forgepal.theforge.data.ForgeIsolatedStore
 import com.chumpautomation.forgepal.theforge.data.ForgeProvider
 import com.chumpautomation.forgepal.theforge.data.ForgeWorkspaceStorage
 import com.chumpautomation.forgepal.theforge.engine.ForgeEngine
 import com.chumpautomation.forgepal.theforge.engine.ForgeRunProgress
+import com.chumpautomation.forgepal.theforge.orchestrator.ForgeOrchestrator
+import com.chumpautomation.forgepal.theforge.orchestrator.ForgeRunConfig
+import com.chumpautomation.forgepal.theforge.orchestrator.defaultRoleBackends
+import com.chumpautomation.forgepal.theforge.sandbox.ByoSandboxClient
+import com.chumpautomation.forgepal.theforge.sandbox.ByoSandboxStore
 import com.chumpautomation.forgepal.theforge.verify.VerifyTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 object TheForgeEntryPoint {
     const val ROUTE = "the_forge"
@@ -110,7 +128,16 @@ fun TheForgeScreen(
     onNavigateBack: () -> Unit,
     onPushWorkspaceToGitHub: (suspend (WorkspaceMeta) -> Result<String>)? = null,
     onOpenGitHubSettings: (() -> Unit)? = null,
+    orchestrator: ForgeOrchestrator? = null,
+    toolchainManager: CompilerToolchainManager? = null,
+    byoSandboxStore: ByoSandboxStore? = null,
+    byoSandboxClient: ByoSandboxClient? = null,
+    releaseKeystoreStore: ReleaseKeystoreStore? = null,
+    zipExporter: ForgeZipExporter = ForgeZipExporter,
+    onOpenFaq: (String?) -> Unit = {},
+    onOpenByoSandbox: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     val gateState by store.gateState.collectAsStateWithLifecycle()
     val progress by engine.progress.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -120,7 +147,32 @@ fun TheForgeScreen(
     var activeBuildJob by remember { mutableStateOf<Job?>(null) }
     var pushingWorkspaceId by remember { mutableStateOf<String?>(null) }
     var showKeysDialog by remember { mutableStateOf(false) }
+    var showExecutionSheet by remember { mutableStateOf(false) }
     var pendingDeleteWorkspace by remember { mutableStateOf<WorkspaceMeta?>(null) }
+    var toolchainStatus by remember { mutableStateOf<ToolchainStatus?>(null) }
+
+    val offlineImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null && toolchainManager != null) {
+            coroutineScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        toolchainManager.importOfflineBundleZip(input)
+                    } ?: Result.failure(IllegalStateException("Could not open selected archive."))
+                }
+                res.fold(
+                    onSuccess = { status ->
+                        toolchainStatus = status
+                        snackbarHostState.showSnackbar("Toolchain bundle imported and verified.")
+                    },
+                    onFailure = { err ->
+                        snackbarHostState.showSnackbar(err.message ?: "Offline import failed.")
+                    },
+                )
+            }
+        }
+    }
 
     suspend fun refreshWorkspaces() {
         workspaces = withContext(Dispatchers.IO) {
@@ -128,9 +180,12 @@ fun TheForgeScreen(
         }
     }
 
-    LaunchedEffect(gateState.isEnabled) {
+    LaunchedEffect(gateState.isEnabled, toolchainManager) {
         if (gateState.isEnabled) {
             refreshWorkspaces()
+        }
+        if (toolchainManager != null) {
+            toolchainStatus = withContext(Dispatchers.IO) { toolchainManager.inspectStatus() }
         }
     }
 
@@ -160,10 +215,10 @@ fun TheForgeScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = if (gateState.isEnabled) {
-                                "Hybrid AI Project Builder"
-                            } else {
-                                "Dormant · Air-Gap Enforced"
+                            text = when {
+                                !gateState.isEnabled -> "Dormant · Air-Gap Enforced"
+                                gateState.activeProvider == ForgeProvider.LOCAL_ONLY -> "Local-Only AI Project Builder"
+                                else -> "Hybrid AI Project Builder"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -171,6 +226,15 @@ fun TheForgeScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { onOpenFaq(null) },
+                        modifier = Modifier.testTag("theforge_open_faq_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                            contentDescription = "Build-to-Deploy FAQ",
+                        )
+                    }
                     if (gateState.isEnabled) {
                         IconButton(
                             onClick = { showKeysDialog = true },
@@ -306,11 +370,117 @@ fun TheForgeScreen(
                     onRequestDeleteWorkspace = { meta ->
                         pendingDeleteWorkspace = meta
                     },
+                    toolchainStatus = toolchainStatus,
+                    onDownloadToolchain = {
+                        toolchainManager?.enqueueDownload(context)
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar("Toolchain download queued via WorkManager.")
+                        }
+                    },
+                    onImportOfflineToolchain = {
+                        offlineImportLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                    },
+                    onOpenByoSandbox = onOpenByoSandbox,
+                    onOpenExecutionSheet = { showExecutionSheet = true },
+                    hasOrchestrator = orchestrator != null,
                     modifier = Modifier
                         .fillMaxSize()
                         .widthIn(max = 760.dp),
                 )
             }
+        }
+    }
+
+    if (showExecutionSheet && orchestrator != null) {
+        val execState by orchestrator.state.collectAsStateWithLifecycle()
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { showExecutionSheet = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            ForgeExecutionSheet(
+                state = execState,
+                onToggleAutoFix = { enabled ->
+                    execState.runId?.let { id ->
+                        coroutineScope.launch { orchestrator.updateLoopConfig(id, enabled, execState.maxAutoFixRetries) }
+                    }
+                },
+                onSelectMaxRetries = { max ->
+                    execState.runId?.let { id ->
+                        coroutineScope.launch { orchestrator.updateLoopConfig(id, execState.enableAutoFixLoop, max) }
+                    }
+                },
+                onSelectRoleBackend = { role, backend ->
+                    orchestrator.updateRoleBackend(role, backend)
+                },
+                onSelectTransport = { transport ->
+                    orchestrator.updateVerifyTransport(transport)
+                },
+                onSelectSigningMode = { mode ->
+                    orchestrator.updateSigningMode(mode)
+                },
+                onPause = { orchestrator.pauseRun() },
+                onResume = { execState.runId?.let { orchestrator.resumeRun(it) } },
+                onCancel = { orchestrator.cancelRun() },
+                onSendSelectedDiagnostics = { ids ->
+                    execState.runId?.let { runId ->
+                        coroutineScope.launch {
+                            orchestrator.sendSelectedDiagnosticsToPatcher(runId, ids)
+                        }
+                    }
+                },
+                onAcceptPatch = { id ->
+                    coroutineScope.launch {
+                        orchestrator.acceptPatch(id)
+                    }
+                },
+                onRejectPatch = { id ->
+                    coroutineScope.launch {
+                        orchestrator.rejectPatch(id)
+                    }
+                },
+                onInstallApk = { apkPath ->
+                    when (val action = ApkInstallHelper.buildInstallIntent(context, File(apkPath))) {
+                        is ApkInstallAction.LaunchInstaller -> runCatching { context.startActivity(action.intent) }
+                        is ApkInstallAction.RequestUnknownSources -> runCatching { context.startActivity(action.settingsIntent) }
+                        is ApkInstallAction.Error -> coroutineScope.launch { snackbarHostState.showSnackbar(action.message) }
+                    }
+                },
+                onExportZip = {
+                    val wsId = execState.workspaceId.ifBlank { workspaces.firstOrNull()?.workspaceId.orEmpty() }
+                    val pName = execState.projectName.ifBlank { "ForgePalProject" }
+                    if (wsId.isNotBlank()) {
+                        coroutineScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                zipExporter.exportWorkspaceZip(storage, wsId, pName, File(context.cacheDir, "exports"))
+                            }
+                            res.fold(
+                                onSuccess = { z -> snackbarHostState.showSnackbar("Exported ${z.name}") },
+                                onFailure = { e -> snackbarHostState.showSnackbar(e.message ?: "Export failed") },
+                            )
+                        }
+                    }
+                },
+                onShareApk = { apkPath ->
+                    ApkInstallHelper.buildShareIntent(context, File(apkPath)).onSuccess { intent ->
+                        runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share APK")) }
+                    }
+                },
+                onPushGitHub = if (onPushWorkspaceToGitHub != null) {
+                    {
+                        val meta = workspaces.firstOrNull { it.workspaceId == execState.workspaceId }
+                        if (meta != null) {
+                            coroutineScope.launch {
+                                onPushWorkspaceToGitHub(meta)
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+                onOpenByoSandboxSetup = onOpenByoSandbox,
+                onOpenFaq = { section -> onOpenFaq(section) },
+                onDismiss = { showExecutionSheet = false },
+            )
         }
     }
 
@@ -495,11 +665,11 @@ private fun AirGapGateContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    listOf(ForgeProvider.AI_STUDIO, ForgeProvider.OPENROUTER).forEach { provider ->
+                    listOf(ForgeProvider.AI_STUDIO, ForgeProvider.OPENROUTER, ForgeProvider.LOCAL_ONLY).forEach { provider ->
                         val label = when (provider) {
                             ForgeProvider.AI_STUDIO -> "Google AI Studio"
                             ForgeProvider.OPENROUTER -> "OpenRouter"
-                            ForgeProvider.LOCAL_ONLY -> "Local Only"
+                            ForgeProvider.LOCAL_ONLY -> "Local Only (Air-Gapped)"
                         }
                         FilterChip(
                             selected = selectedProvider == provider,
@@ -510,50 +680,63 @@ private fun AirGapGateContent(
                     }
                 }
 
-                OutlinedTextField(
-                    value = apiKeyInput,
-                    onValueChange = { apiKeyInput = it },
-                    label = {
-                        Text(
-                            if (selectedProvider == ForgeProvider.AI_STUDIO) {
-                                "Google AI Studio API Key (optional)"
-                            } else {
-                                "OpenRouter API Key (optional)"
-                            },
-                        )
-                    },
-                    singleLine = true,
-                    visualTransformation = if (showApiKey) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        IconButton(onClick = { showApiKey = !showApiKey }) {
-                            Icon(
-                                imageVector = if (showApiKey) {
-                                    Icons.Filled.VisibilityOff
+                if (selectedProvider != ForgeProvider.LOCAL_ONLY) {
+                    OutlinedTextField(
+                        value = apiKeyInput,
+                        onValueChange = { apiKeyInput = it },
+                        label = {
+                            Text(
+                                if (selectedProvider == ForgeProvider.AI_STUDIO) {
+                                    "Google AI Studio API Key (optional)"
                                 } else {
-                                    Icons.Filled.Visibility
+                                    "OpenRouter API Key (optional)"
                                 },
-                                contentDescription = if (showApiKey) "Hide API key" else "Show API key",
                             )
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("theforge_gate_apikey_input"),
-                )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showApiKey) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                Icon(
+                                    imageVector = if (showApiKey) {
+                                        Icons.Filled.VisibilityOff
+                                    } else {
+                                        Icons.Filled.Visibility
+                                    },
+                                    contentDescription = if (showApiKey) "Hide API key" else "Show API key",
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("theforge_gate_apikey_input"),
+                    )
+                }
 
                 Button(
-                    onClick = { onEnableForge(selectedProvider, apiKeyInput) },
-                    enabled = disclaimerChecked,
+                    onClick = {
+                        onEnableForge(
+                            selectedProvider,
+                            if (selectedProvider == ForgeProvider.LOCAL_ONLY) "" else apiKeyInput,
+                        )
+                    },
+                    enabled = disclaimerChecked || selectedProvider == ForgeProvider.LOCAL_ONLY,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .testTag("theforge_enable_button"),
                 ) {
-                    Text("Enable The Forge")
+                    Text(
+                        if (selectedProvider == ForgeProvider.LOCAL_ONLY) {
+                            "Enable The Forge (Local Only)"
+                        } else {
+                            "Enable The Forge"
+                        },
+                    )
                 }
             }
         }
@@ -579,6 +762,12 @@ private fun ActiveForgeDashboard(
     modifier: Modifier = Modifier,
     pushingWorkspaceId: String? = null,
     onRequestPushWorkspace: ((WorkspaceMeta) -> Unit)? = null,
+    toolchainStatus: ToolchainStatus? = null,
+    onDownloadToolchain: () -> Unit = {},
+    onImportOfflineToolchain: () -> Unit = {},
+    onOpenByoSandbox: () -> Unit = {},
+    onOpenExecutionSheet: () -> Unit = {},
+    hasOrchestrator: Boolean = false,
 ) {
     var projectName by rememberSaveable { mutableStateOf("") }
     var userPrompt by rememberSaveable { mutableStateOf("") }
@@ -587,9 +776,18 @@ private fun ActiveForgeDashboard(
     var pastedErrorLog by rememberSaveable { mutableStateOf("") }
 
     Column(modifier = modifier) {
+        val isLocalOnly = gateState.activeProvider == ForgeProvider.LOCAL_ONLY
         Surface(
-            color = MaterialTheme.colorScheme.tertiaryContainer,
-            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+            color = if (isLocalOnly) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.tertiaryContainer
+            },
+            contentColor = if (isLocalOnly) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onTertiaryContainer
+            },
             tonalElevation = 2.dp,
             modifier = Modifier
                 .fillMaxWidth()
@@ -603,18 +801,26 @@ private fun ActiveForgeDashboard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Warning,
-                    contentDescription = "Hybrid mode warning",
+                    imageVector = if (isLocalOnly) Icons.Filled.Lock else Icons.Filled.Warning,
+                    contentDescription = if (isLocalOnly) "Local-only mode" else "Hybrid mode warning",
                     modifier = Modifier.size(20.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "HYBRID MODE • NOT AIR-GAPPED (${gateState.activeProvider.name})",
+                        text = if (isLocalOnly) {
+                            "LOCAL-ONLY MODE • AIR-GAPPED (LOCAL_ONLY)"
+                        } else {
+                            "HYBRID MODE • NOT AIR-GAPPED (${gateState.activeProvider.name})"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "Keys: AI Studio ${if (gateState.hasAiStudioKey) "SET" else "NONE"} • OpenRouter ${if (gateState.hasOpenRouterKey) "SET" else "NONE"}",
+                        text = if (isLocalOnly) {
+                            "On-device models & compiler only · Cloud sockets blocked"
+                        } else {
+                            "Keys: AI Studio ${if (gateState.hasAiStudioKey) "SET" else "NONE"} • OpenRouter ${if (gateState.hasOpenRouterKey) "SET" else "NONE"}"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }
@@ -651,6 +857,78 @@ private fun ActiveForgeDashboard(
                         progress = progress,
                         onCancel = onCancelBuild,
                     )
+                }
+            }
+
+            if (toolchainStatus != null || hasOrchestrator) {
+                item(key = "toolchain_and_orchestrator") {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "On-Device Compiler & Multi-Agent Engine",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            toolchainStatus?.let { ts ->
+                                val summary = buildString {
+                                    append("ABI arm64: ${if (ts.nativeAbiSupported) "OK" else "UNSUPPORTED"}")
+                                    append(" · Binaries: ${if (ts.nativeBinariesPresent) "READY" else "MISSING"}")
+                                    append(" · Artifacts: ${if (ts.allArtifactsReady) "READY" else "${ts.missingArtifacts.size} missing"}")
+                                }
+                                Text(
+                                    text = summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = "Free disk: ${ts.freeDiskBytes / (1024L * 1024L)} MB · RAM: ${ts.totalRamMb} MB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (toolchainStatus != null && !toolchainStatus.allArtifactsReady) {
+                                    OutlinedButton(onClick = onDownloadToolchain) {
+                                        Text("Download Toolchain")
+                                    }
+                                    OutlinedButton(onClick = onImportOfflineToolchain) {
+                                        Text("Import Offline .zip")
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenByoSandbox,
+                                    modifier = Modifier.testTag("theforge_open_byo_sandbox_button"),
+                                ) {
+                                    Icon(Icons.Filled.Cloud, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("BYO Sandbox")
+                                }
+                                if (hasOrchestrator) {
+                                    Button(
+                                        onClick = onOpenExecutionSheet,
+                                        modifier = Modifier.testTag("theforge_launch_execution_sheet_button"),
+                                    ) {
+                                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Launch Multi-Agent Execution")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

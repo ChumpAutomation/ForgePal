@@ -946,6 +946,8 @@ class ForgeEngine(
     }
 
     private fun mapVerificationTransport(transport: VerifyTransport): VerificationTransport = when (transport) {
+        VerifyTransport.ON_DEVICE_COMPILER -> VerificationTransport.ON_DEVICE_COMPILER
+        VerifyTransport.BYO_REMOTE_SANDBOX -> VerificationTransport.BYO_REMOTE_SANDBOX
         VerifyTransport.TERMUX_LOCAL -> VerificationTransport.TERMUX_RUN_COMMAND
         VerifyTransport.GITHUB_ACTIONS -> VerificationTransport.GITHUB_ACTIONS
         VerifyTransport.PASTED_LOG -> VerificationTransport.MANUAL_LOG

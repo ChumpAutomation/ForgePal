@@ -18,6 +18,8 @@ import java.io.File
 import kotlin.coroutines.coroutineContext
 
 enum class VerifyTransport {
+    ON_DEVICE_COMPILER,
+    BYO_REMOTE_SANDBOX,
     TERMUX_LOCAL,
     GITHUB_ACTIONS,
     PASTED_LOG,
@@ -35,6 +37,8 @@ class ForgeVerifyRunner(
     private val storage: ForgeWorkspaceStorage,
     private val store: ForgeIsolatedStore,
     private val onGitHubPushAndDispatch: (suspend (workspaceTree: File, buildCommand: String) -> Result<String>)? = null,
+    private val onOnDeviceCompile: (suspend (workspaceId: String, contract: ForgeContract) -> VerifyOutcome)? = null,
+    private val onByoSandboxCompile: (suspend (workspaceId: String, contract: ForgeContract) -> VerifyOutcome)? = null,
 ) {
     private val appContext = context.applicationContext
 
@@ -45,6 +49,10 @@ class ForgeVerifyRunner(
         pastedLog: String? = null,
     ): VerifyOutcome = withContext(Dispatchers.IO) {
         when (transport) {
+            VerifyTransport.ON_DEVICE_COMPILER -> onOnDeviceCompile?.invoke(workspaceId, contract)
+                ?: VerifyOutcome(false, -1, "On-device compiler hook not configured.", transport)
+            VerifyTransport.BYO_REMOTE_SANDBOX -> onByoSandboxCompile?.invoke(workspaceId, contract)
+                ?: VerifyOutcome(false, -1, "BYO Remote Cloud Sandbox is not configured.", transport)
             VerifyTransport.PASTED_LOG -> verifyPastedLog(workspaceId, pastedLog)
             VerifyTransport.TERMUX_LOCAL -> verifyTermuxLocal(workspaceId, contract)
             VerifyTransport.GITHUB_ACTIONS -> verifyGitHubActions(workspaceId, contract)

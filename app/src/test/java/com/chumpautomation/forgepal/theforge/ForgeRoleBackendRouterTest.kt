@@ -108,7 +108,12 @@ class ForgeRoleBackendRouterTest {
         val root = File(context.cacheDir, "gh_local_only_${System.currentTimeMillis()}")
         val storage = ForgeWorkspaceStorage(root)
         storage.createWorkspace("ws_gh", WorkspaceMeta("ws_gh", "GhDemo", createdAtEpochMs = 1L, updatedAtEpochMs = 1L))
-        val runner = ForgeVerifyRunner(context, storage, store) { _, _ -> Result.success("pushed") }
+        val runner = ForgeVerifyRunner(
+            context = context,
+            storage = storage,
+            store = store,
+            onGitHubPushAndDispatch = { _, _ -> Result.success("pushed") },
+        )
         val contract = ForgeContract(
             projectName = "GhDemo",
             projectType = ForgeProjectType.ANDROID,

@@ -1,0 +1,106 @@
+{
+  "version": "2026.12.1",
+  "minFreeDiskBytes": 524288000,
+  "recommendedRamMb": 4096,
+  "artifacts": [
+    {
+      "id": "android_sdk_platform_36",
+      "relativePath": "sdk/android.jar",
+      "url": "https://dl.google.com/android/repository/platform-36_r02.zip",
+      "mirrorUrl": null,
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 62914560,
+      "requiresDexBootstrap": false,
+      "extractEntryPath": "android-36/android.jar",
+      "license": "Android-SDK-License"
+    },
+    {
+      "id": "kotlin_stdlib",
+      "relativePath": "libs/kotlin-stdlib-2.0.21.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21.jar",
+      "mirrorUrl": "https://cache-redirector.jetbrains.com/maven-central/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21.jar",
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 1750000,
+      "requiresDexBootstrap": false,
+      "extractEntryPath": null,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "compose_runtime",
+      "relativePath": "libs/compose-runtime-1.7.6.jar",
+      "url": "https://dl.google.com/dl/android/maven2/androidx/compose/runtime/runtime-android/1.7.6/runtime-android-1.7.6.aar",
+      "mirrorUrl": null,
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 2100000,
+      "requiresDexBootstrap": false,
+      "extractEntryPath": "classes.jar",
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "compose_ui",
+      "relativePath": "libs/compose-ui-1.7.6.jar",
+      "url": "https://dl.google.com/dl/android/maven2/androidx/compose/ui/ui-android/1.7.6/ui-android-1.7.6.aar",
+      "mirrorUrl": null,
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 3500000,
+      "requiresDexBootstrap": false,
+      "extractEntryPath": "classes.jar",
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "compose_foundation",
+      "relativePath": "libs/compose-foundation-1.7.6.jar",
+      "url": "https://dl.google.com/dl/android/maven2/androidx/compose/foundation/foundation-android/1.7.6/foundation-android-1.7.6.aar",
+      "mirrorUrl": null,
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 3100000,
+      "requiresDexBootstrap": false,
+      "extractEntryPath": "classes.jar",
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "compose_material3",
+      "relativePath": "libs/compose-material3-1.3.1.jar",
+      "url": "https://dl.google.com/dl/android/maven2/androidx/compose/material3/material3-android/1.3.1/material3-android-1.3.1.aar",
+      "mirrorUrl": null,
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 4200000,
+      "requiresDexBootstrap": false,
+      "extractEntryPath": "classes.jar",
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "kotlin_compiler_embeddable",
+      "relativePath": "compiler/kotlin-compiler-embeddable-2.0.21.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/2.0.21/kotlin-compiler-embeddable-2.0.21.jar",
+      "mirrorUrl": "https://cache-redirector.jetbrains.com/maven-central/org/jetbrains/kotlin/kotlin-compiler-embeddable/2.0.21/kotlin-compiler-embeddable-2.0.21.jar",
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 58000000,
+      "requiresDexBootstrap": true,
+      "extractEntryPath": null,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "kotlin_compose_compiler_plugin",
+      "relativePath": "compiler/kotlin-compose-compiler-plugin-embeddable-2.0.21.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-compose-compiler-plugin-embeddable/2.0.21/kotlin-compose-compiler-plugin-embeddable-2.0.21.jar",
+      "mirrorUrl": "https://cache-redirector.jetbrains.com/maven-central/org/jetbrains/kotlin/kotlin-compose-compiler-plugin-embeddable/2.0.21/kotlin-compose-compiler-plugin-embeddable-2.0.21.jar",
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 1600000,
+      "requiresDexBootstrap": true,
+      "extractEntryPath": null,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "ecj_compiler",
+      "relativePath": "compiler/ecj-3.38.0.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/eclipse/jdt/ecj/3.38.0/ecj-3.38.0.jar",
+      "mirrorUrl": "https://cache-redirector.jetbrains.com/maven-central/org/eclipse/jdt/ecj/3.38.0/ecj-3.38.0.jar",
+      "sha256": "PENDING_PIN_VIA_BUILD_SCRIPT",
+      "sizeBytes": 3300000,
+      "requiresDexBootstrap": true,
+      "extractEntryPath": null,
+      "license": "EPL-2.0"
+    }
+  ]
+}

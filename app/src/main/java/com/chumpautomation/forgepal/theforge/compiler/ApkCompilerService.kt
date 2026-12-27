@@ -110,7 +110,7 @@ class ApkCompilerService : Service() {
         val job = serviceScope.launch {
             try {
                 val executor = buildExecutorProvider?.invoke(this@ApkCompilerService)
-                    ?: defaultUnavailableExecutor()
+                    ?: defaultPipelineExecutor()
                 val result = executor(
                     request,
                     { stageIdx, totalStages, stageName, message ->
@@ -186,13 +186,26 @@ class ApkCompilerService : Service() {
         runCatching { target.send(message) }
     }
 
-    private fun defaultUnavailableExecutor(): CompilerBuildExecutor = { req, _, _ ->
-        CompilerBuildResult(
-            buildId = req.buildId,
-            success = false,
-            exitCode = -1,
-            errorSummary = "On-device compiler pipeline is not attached in this build.",
+    private fun defaultPipelineExecutor(): CompilerBuildExecutor {
+        val toolchainManager = CompilerToolchainManager(this)
+        val releaseKeystoreStore = ReleaseKeystoreStore(this)
+        val keysDir = File(filesDir, "compiler_keys")
+        val tmpParent = File(cacheDir, COMPILER_TMP_DIR)
+        val pipeline = OnDeviceApkPipeline(
+            toolchainManager = toolchainManager,
+            releaseKeystoreStore = releaseKeystoreStore,
+            keysDir = keysDir,
+            tmpParentDir = tmpParent,
         )
+        val nativeLibDir = File(applicationInfo.nativeLibraryDir.orEmpty())
+        return { request, onProgress, onLogLine ->
+            pipeline.execute(
+                request = request,
+                nativeLibDir = nativeLibDir,
+                onProgress = onProgress,
+                onLogLine = onLogLine,
+            )
+        }
     }
 
     companion object {

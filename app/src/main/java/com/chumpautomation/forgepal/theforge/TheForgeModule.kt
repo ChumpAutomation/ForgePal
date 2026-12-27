@@ -1,16 +1,33 @@
 package com.chumpautomation.forgepal.theforge
 
 import android.content.Context
+import com.chumpautomation.forgepal.theforge.compiler.ApkCompilerClient
+import com.chumpautomation.forgepal.theforge.compiler.CompilerBuildRequest
+import com.chumpautomation.forgepal.theforge.compiler.CompilerToolchainManager
+import com.chumpautomation.forgepal.theforge.compiler.ForgeZipExporter
+import com.chumpautomation.forgepal.theforge.compiler.ReleaseKeystoreStore
 import com.chumpautomation.forgepal.theforge.data.ForgeIsolatedStore
 import com.chumpautomation.forgepal.theforge.data.ForgeWorkspaceStorage
 import com.chumpautomation.forgepal.theforge.engine.ForgeEngine
 import com.chumpautomation.forgepal.theforge.network.ForgeCloudClient
+import com.chumpautomation.forgepal.theforge.orchestrator.CompileTransportDispatcher
+import com.chumpautomation.forgepal.theforge.orchestrator.CompilerDiagnosticParser
+import com.chumpautomation.forgepal.theforge.orchestrator.ForgeOrchestrator
+import com.chumpautomation.forgepal.theforge.orchestrator.ForgeRoleBackendRouter
+import com.chumpautomation.forgepal.theforge.orchestrator.OrchestratorCompileResult
+import com.chumpautomation.forgepal.theforge.orchestrator.SigningMode
+import com.chumpautomation.forgepal.theforge.sandbox.ByoSandboxClient
+import com.chumpautomation.forgepal.theforge.sandbox.ByoSandboxStore
 import com.chumpautomation.forgepal.theforge.verify.ForgeVerifyRunner
+import com.chumpautomation.forgepal.theforge.verify.VerifyOutcome
+import com.chumpautomation.forgepal.theforge.verify.VerifyTransport
 import com.example.core.github.GitHubCredentialStore
 import com.example.core.github.GitHubPushClient
 import com.example.core.inference.AgentEvent
 import com.example.core.inference.InferenceRequest
 import com.example.core.inference.LocalLlamaEngine
+import com.example.core.security.ApiCredentialStore
+import com.example.data.local.dao.ForgeOrchestratorDao
 import com.example.data.local.entity.ModelEntity
 import com.example.data.local.entity.ModelStatus
 import com.example.data.repository.ModelCatalogRepository
@@ -18,6 +35,7 @@ import com.example.data.repository.ModelStorageManager
 import com.example.data.worker.ModelDownloadWorker
 import kotlinx.coroutines.flow.first
 import java.io.File
+import java.util.UUID
 
 class TheForgeModule(
     context: Context,
@@ -25,6 +43,8 @@ class TheForgeModule(
     private val modelCatalogRepository: ModelCatalogRepository,
     private val modelStorageManager: ModelStorageManager,
     private val gitHubCredentialStore: GitHubCredentialStore,
+    private val orchestratorDao: ForgeOrchestratorDao? = null,
+    private val apiCredentialStore: ApiCredentialStore? = null,
 ) {
     private val appContext = context.applicationContext
 
@@ -44,12 +64,61 @@ class TheForgeModule(
 
     val storage: ForgeWorkspaceStorage = ForgeWorkspaceStorage(appContext.filesDir)
 
+    val byoSandboxStore: ByoSandboxStore = ByoSandboxStore(appContext)
+
+    val byoSandboxClient: ByoSandboxClient = ByoSandboxClient(
+        gateStore = store,
+        sandboxStore = byoSandboxStore,
+        storage = storage,
+    )
+
+    val toolchainManager: CompilerToolchainManager = CompilerToolchainManager(appContext)
+
+    val releaseKeystoreStore: ReleaseKeystoreStore = ReleaseKeystoreStore(appContext)
+
+    val compilerClient: ApkCompilerClient = ApkCompilerClient(appContext)
+
+    val zipExporter: ForgeZipExporter = ForgeZipExporter
+
     val verifyRunner: ForgeVerifyRunner = ForgeVerifyRunner(
         context = appContext,
         storage = storage,
         store = store,
         onGitHubPushAndDispatch = { workspaceTree, buildCommand ->
             pushWorkspaceForActions(workspaceTree = workspaceTree, buildCommand = buildCommand)
+        },
+        onOnDeviceCompile = { workspaceId, contract ->
+            val outDir = File(appContext.cacheDir, "apks").apply { mkdirs() }
+            val buildId = UUID.randomUUID().toString()
+            val outApk = File(outDir, "${workspaceId}-${buildId.take(8)}.apk")
+            val res = compilerClient.compile(
+                request = CompilerBuildRequest(
+                    buildId = buildId,
+                    workspaceDir = storage.getTreeDirectory(workspaceId).absolutePath,
+                    outputApkPath = outApk.absolutePath,
+                    applicationId = contract.applicationId ?: "com.example.${workspaceId.filter { it.isLetterOrDigit() }.lowercase().ifBlank { "app" }}",
+                    minSdk = contract.minSdk,
+                    targetSdk = contract.targetSdk,
+                    composeEnabled = contract.composeEnabled,
+                    signingMode = SigningMode.DEBUG_AUTO,
+                ),
+                onProgress = { _, _, _, _ -> },
+                onLogLine = { _, _ -> },
+            )
+            storage.saveBuildErrors(workspaceId, res.rawLog.ifBlank { res.errorSummary.orEmpty() })
+            VerifyOutcome(res.success, res.exitCode, res.rawLog.ifBlank { res.errorSummary.orEmpty() }, VerifyTransport.ON_DEVICE_COMPILER)
+        },
+        onByoSandboxCompile = { workspaceId, _ ->
+            val outDir = File(appContext.cacheDir, "apks").apply { mkdirs() }
+            val res = byoSandboxClient.runRemoteBuild(
+                workspaceId = workspaceId,
+                signingMode = SigningMode.DEBUG_AUTO,
+                outputDir = outDir,
+                onProgress = { _, _ -> },
+                onLogLine = { _, _ -> },
+            )
+            storage.saveBuildErrors(workspaceId, res.rawLog)
+            VerifyOutcome(res.success, res.exitCode, res.rawLog, VerifyTransport.BYO_REMOTE_SANDBOX)
         },
     )
 
@@ -67,8 +136,92 @@ class TheForgeModule(
         },
     )
 
+    val roleBackendRouter: ForgeRoleBackendRouter = ForgeRoleBackendRouter(
+        store = store,
+        cloudClient = cloudClient,
+        apiCredentialStore = apiCredentialStore,
+        localGgufGenerate = { _, systemPrompt, userPrompt, maxTokens ->
+            runLocalGgufInference(
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
+                maxTokens = maxTokens,
+            )
+        },
+    )
+
+    private val compileDispatcher: CompileTransportDispatcher = CompileTransportDispatcher { req, onProgress, onLogLine ->
+        val treeDir = storage.getTreeDirectory(req.workspaceId)
+        val outDir = File(appContext.cacheDir, "apks").apply { mkdirs() }
+        val contract = storage.loadContract(req.workspaceId)
+        when (req.transport) {
+            VerifyTransport.ON_DEVICE_COMPILER -> {
+                val outApk = File(outDir, "${req.workspaceId}-a${req.attemptNumber}.apk")
+                val res = compilerClient.compile(
+                    request = CompilerBuildRequest(
+                        buildId = "${req.runId.take(8)}-${req.attemptNumber}",
+                        workspaceDir = treeDir.absolutePath,
+                        outputApkPath = outApk.absolutePath,
+                        applicationId = contract?.applicationId ?: "com.example.${req.workspaceId.filter { it.isLetterOrDigit() }.lowercase().ifBlank { "app" }}",
+                        minSdk = contract?.minSdk ?: 26,
+                        targetSdk = contract?.targetSdk ?: 36,
+                        composeEnabled = contract?.composeEnabled ?: true,
+                        signingMode = req.signingMode,
+                    ),
+                    onProgress = { stageIdx, totalStages, stageName, msg ->
+                        val pct = ((stageIdx - 1).coerceAtLeast(0) * 100) / totalStages.coerceAtLeast(1)
+                        onProgress(pct, "[$stageName] $msg")
+                    },
+                    onLogLine = onLogLine,
+                )
+                OrchestratorCompileResult(
+                    success = res.success,
+                    exitCode = res.exitCode,
+                    rawLog = res.rawLog.ifBlank { res.errorSummary.orEmpty() },
+                    outputApkPath = res.apkPath,
+                    diagnostics = res.diagnostics.ifEmpty {
+                        CompilerDiagnosticParser.parse(res.rawLog.ifBlank { res.errorSummary.orEmpty() }, treeDir)
+                    },
+                )
+            }
+            VerifyTransport.BYO_REMOTE_SANDBOX -> {
+                byoSandboxClient.runRemoteBuild(
+                    workspaceId = req.workspaceId,
+                    signingMode = req.signingMode,
+                    outputDir = outDir,
+                    onProgress = onProgress,
+                    onLogLine = onLogLine,
+                )
+            }
+            else -> {
+                val fallbackContract = contract ?: return@CompileTransportDispatcher OrchestratorCompileResult(
+                    success = false,
+                    exitCode = -1,
+                    rawLog = "Missing contract.json for workspace ${req.workspaceId}.",
+                )
+                val outcome = verifyRunner.verifyWorkspace(req.workspaceId, fallbackContract, req.transport)
+                onLogLine(outcome.rawLog, !outcome.success)
+                OrchestratorCompileResult(
+                    success = outcome.success,
+                    exitCode = outcome.exitCode,
+                    rawLog = outcome.rawLog,
+                    diagnostics = if (outcome.success) emptyList() else CompilerDiagnosticParser.parse(outcome.rawLog, treeDir),
+                )
+            }
+        }
+    }
+
+    val orchestrator: ForgeOrchestrator? = orchestratorDao?.let { dao ->
+        ForgeOrchestrator(
+            dao = dao,
+            storage = storage,
+            router = roleBackendRouter,
+            compileDispatcher = compileDispatcher,
+        )
+    }
+
     fun teardownOnShutdown() {
         cloudClient.teardown()
+        compilerClient.unbindNow()
     }
 
     fun isGitHubConfigured(): Boolean {

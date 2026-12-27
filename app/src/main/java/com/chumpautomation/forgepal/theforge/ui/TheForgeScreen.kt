@@ -381,7 +381,28 @@ fun TheForgeScreen(
                         offlineImportLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                     },
                     onOpenByoSandbox = onOpenByoSandbox,
-                    onOpenExecutionSheet = { showExecutionSheet = true },
+                    onOpenExecutionSheet = { pName, prompt, transport ->
+                        if (orchestrator != null && prompt.isNotBlank() && !orchestrator.state.value.isRunning) {
+                            val current = orchestrator.state.value
+                            val baseId = pName.trim().ifBlank { "ForgeApp" }
+                                .replace(Regex("[^A-Za-z0-9_-]"), "_")
+                                .take(32)
+                            val wsId = ForgeWorkspacePaths.sanitizeWorkspaceId("${baseId}_${System.currentTimeMillis()}")
+                            orchestrator.startRun(
+                                ForgeRunConfig(
+                                    workspaceId = wsId,
+                                    projectName = pName.trim().ifBlank { "ForgeApp" },
+                                    userPrompt = prompt.trim(),
+                                    roleBackends = current.roleBackends,
+                                    verifyTransport = transport,
+                                    signingMode = current.signingMode,
+                                    enableAutoFixLoop = current.enableAutoFixLoop,
+                                    maxAutoFixRetries = current.maxAutoFixRetries,
+                                ),
+                            )
+                        }
+                        showExecutionSheet = true
+                    },
                     hasOrchestrator = orchestrator != null,
                     modifier = Modifier
                         .fillMaxSize()
@@ -400,13 +421,19 @@ fun TheForgeScreen(
             ForgeExecutionSheet(
                 state = execState,
                 onToggleAutoFix = { enabled ->
-                    execState.runId?.let { id ->
-                        coroutineScope.launch { orchestrator.updateLoopConfig(id, enabled, execState.maxAutoFixRetries) }
+                    val runId = execState.runId
+                    if (runId != null) {
+                        coroutineScope.launch { orchestrator.updateLoopConfig(runId, enabled, execState.maxAutoFixRetries) }
+                    } else {
+                        orchestrator.updateDraftLoopConfig(enabled, execState.maxAutoFixRetries)
                     }
                 },
                 onSelectMaxRetries = { max ->
-                    execState.runId?.let { id ->
-                        coroutineScope.launch { orchestrator.updateLoopConfig(id, execState.enableAutoFixLoop, max) }
+                    val runId = execState.runId
+                    if (runId != null) {
+                        coroutineScope.launch { orchestrator.updateLoopConfig(runId, execState.enableAutoFixLoop, max) }
+                    } else {
+                        orchestrator.updateDraftLoopConfig(execState.enableAutoFixLoop, max)
                     }
                 },
                 onSelectRoleBackend = { role, backend ->
@@ -766,7 +793,7 @@ private fun ActiveForgeDashboard(
     onDownloadToolchain: () -> Unit = {},
     onImportOfflineToolchain: () -> Unit = {},
     onOpenByoSandbox: () -> Unit = {},
-    onOpenExecutionSheet: () -> Unit = {},
+    onOpenExecutionSheet: (projectName: String, prompt: String, transport: VerifyTransport) -> Unit = { _, _, _ -> },
     hasOrchestrator: Boolean = false,
 ) {
     var projectName by rememberSaveable { mutableStateOf("") }
@@ -918,7 +945,9 @@ private fun ActiveForgeDashboard(
                                 }
                                 if (hasOrchestrator) {
                                     Button(
-                                        onClick = onOpenExecutionSheet,
+                                        onClick = {
+                                            onOpenExecutionSheet(projectName, userPrompt, selectedTransport)
+                                        },
                                         modifier = Modifier.testTag("theforge_launch_execution_sheet_button"),
                                     ) {
                                         Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))

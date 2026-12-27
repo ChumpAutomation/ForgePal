@@ -127,6 +127,13 @@ class ForgeOrchestrator(
         }
     }
 
+    fun updateDraftLoopConfig(enableAutoFixLoop: Boolean, maxAutoFixRetries: Int) {
+        val bounded = maxAutoFixRetries.coerceIn(0, 5)
+        _state.update {
+            it.copy(enableAutoFixLoop = enableAutoFixLoop, maxAutoFixRetries = bounded)
+        }
+    }
+
     fun updateRoleBackend(role: AgentRole, config: RoleBackendConfig) {
         _state.update { current ->
             current.copy(roleBackends = current.roleBackends + (role to config))

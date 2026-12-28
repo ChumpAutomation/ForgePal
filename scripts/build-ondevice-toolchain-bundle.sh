@@ -70,7 +70,10 @@ PY
   if [[ "$needs_dex" == "true" && -n "${D8_JAR:-}" && -f "$D8_JAR" ]]; then
     dex_out="${target_file%.jar}.dex.jar"
     echo "  Pre-DEXing $rel -> $(basename "$dex_out")"
-    java -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 26 --output "$dex_out" "$target_file"
+    if ! java -Xmx4g -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 26 --output "$dex_out" "$target_file"; then
+      echo "  WARNING: Pre-DEX failed for $id; removing partial output (device will bootstrap or retry)" >&2
+      rm -f "$dex_out"
+    fi
   fi
 
   sha="$(sha256sum "$target_file" | awk '{print $1}')"
@@ -92,6 +95,11 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             arc = os.path.relpath(full, root).replace(os.sep, "/")
             zf.write(full, arc)
 PY
+
+if [[ "${WRITE_MANIFEST:-0}" == "1" ]]; then
+  cp "$UPDATED_MANIFEST" "$MANIFEST"
+  echo "Pinned manifest written to: $MANIFEST"
+fi
 
 echo "Offline bundle written to: $OUT_ZIP"
 echo "Pinned manifest copy saved at stdout summary below:"

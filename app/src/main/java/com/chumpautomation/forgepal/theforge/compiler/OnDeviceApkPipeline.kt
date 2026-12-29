@@ -198,6 +198,25 @@ class OnDeviceApkPipeline(
                 kotlinJavaCompiler.compile(kotlinFiles, javaFiles, classpathJars, classesDir, request)
             } else {
                 val compilerDir = File(toolchainRoot, "compiler")
+                val pendingDex = toolchainManager.pendingDexArtifacts()
+                if (pendingDex.isNotEmpty()) {
+                    pendingDex.forEachIndexed { idx, (spec, jarFile) ->
+                        val dexOut = CompilerToolchainManager.dexFileFor(toolchainRoot, spec.relativePath)
+                        onProgress(2, TOTAL_STAGES, "kotlinc", "Optimizing ${spec.id} (${idx + 1}/${pendingDex.size})...")
+                        val bootRes = toolchainManager.bootstrapDexArtifact(
+                            inputJar = jarFile,
+                            outputDexJar = dexOut,
+                            onShardProgress = { done, total ->
+                                onProgress(2, TOTAL_STAGES, "kotlinc", "Optimizing ${spec.id}: shard $done/$total")
+                            },
+                        )
+                        if (bootRes.isFailure) {
+                            val msg = bootRes.exceptionOrNull()?.message ?: "DEX bootstrap failed for ${spec.id}"
+                            log(msg, true)
+                            return@withContext fail(-1, msg)
+                        }
+                    }
+                }
                 val dexJars = compilerDir.listFiles { f -> f.isFile && f.name.endsWith(".dex.jar") }
                     ?.sortedBy { it.name }
                     .orEmpty()

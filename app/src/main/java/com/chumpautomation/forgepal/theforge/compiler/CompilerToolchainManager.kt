@@ -8,17 +8,24 @@ import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.android.tools.r8.D8
 import com.android.tools.r8.D8Command
 import com.android.tools.r8.OutputMode
+import com.example.ForgePalApp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 @Serializable
 data class ToolchainArtifactSpec(
@@ -49,6 +56,7 @@ data class ToolchainStatus(
     val freeDiskBytes: Long,
     val totalRamMb: Long,
     val missingArtifacts: List<String>,
+    val jarsDownloaded: Boolean = false,
 )
 
 class CompilerToolchainManager(
@@ -83,6 +91,22 @@ class CompilerToolchainManager(
         return aapt2.isFile && zipalign.isFile
     }
 
+    fun pendingDexArtifacts(
+        manifest: ToolchainManifest = runCatching { loadManifest() }.getOrElse {
+            ToolchainManifest(version = "0", minFreeDiskBytes = 524_288_000L, recommendedRamMb = 4096L, artifacts = emptyList())
+        },
+    ): List<Pair<ToolchainArtifactSpec, File>> {
+        val root = toolchainRootDir()
+        return manifest.artifacts.mapNotNull { spec ->
+            if (!spec.requiresDexBootstrap) return@mapNotNull null
+            val jarFile = safeResolve(root, spec.relativePath) ?: return@mapNotNull null
+            if (!jarFile.isFile || jarFile.length() == 0L) return@mapNotNull null
+            val dexFile = dexFileFor(root, spec.relativePath)
+            if (dexFile.isFile && dexFile.length() > 0L) return@mapNotNull null
+            spec to jarFile
+        }
+    }
+
     fun inspectStatus(manifest: ToolchainManifest = runCatching { loadManifest() }.getOrElse {
         ToolchainManifest(version = "0", minFreeDiskBytes = 524_288_000L, recommendedRamMb = 4096L, artifacts = emptyList())
     }): ToolchainStatus {
@@ -95,11 +119,13 @@ class CompilerToolchainManager(
         val root = toolchainRootDir()
         val missing = mutableListOf<String>()
         var allReadOnly = true
+        var allJarsPresent = manifest.artifacts.isNotEmpty()
 
         for (artifact in manifest.artifacts) {
             val file = safeResolve(root, artifact.relativePath)
             if (file == null || !file.isFile || file.length() == 0L) {
                 missing += artifact.id
+                allJarsPresent = false
                 continue
             }
             if (file.canWrite()) {
@@ -135,6 +161,7 @@ class CompilerToolchainManager(
             freeDiskBytes = freeDisk,
             totalRamMb = totalRam,
             missingArtifacts = missing,
+            jarsDownloaded = allJarsPresent,
         )
     }
 
@@ -193,7 +220,6 @@ class CompilerToolchainManager(
                 }
 
                 if (resolved.exists()) {
-                    // Make writable only if replacing an existing read-only file isn't blocked by OS delete semantics
                     resolved.delete()
                 }
                 if (!tmp.renameTo(resolved)) {
@@ -213,28 +239,195 @@ class CompilerToolchainManager(
         inspectStatus(manifest)
     }
 
+    /**
+     * Converts a compiler JAR into a multi-DEX `.dex.jar` using bounded memory shards so
+     * conversion never exhausts the Android JVM heap. Refuses large (> 8 MB) JARs outside
+     * the isolated `:compiler` process unless [allowMainProcessForTests] is explicitly set.
+     */
     fun bootstrapDexArtifact(
         inputJar: File,
         outputDexJar: File,
         minSdk: Int = 26,
-    ): Result<File> = runCatching {
-        require(inputJar.isFile) { "Input JAR not found: ${inputJar.absolutePath}" }
-        outputDexJar.parentFile?.mkdirs()
-        val tmpOut = File(outputDexJar.parentFile, "${outputDexJar.name}.tmp.jar")
-        if (tmpOut.exists()) tmpOut.delete()
-        val cmd = D8Command.builder()
-            .addProgramFiles(inputJar.toPath())
-            .setOutput(tmpOut.toPath(), OutputMode.DexIndexed)
-            .setMinApiLevel(minSdk)
-            .build()
-        D8.run(cmd)
-        if (outputDexJar.exists()) outputDexJar.delete()
-        if (!tmpOut.renameTo(outputDexJar)) {
-            tmpOut.copyTo(outputDexJar, overwrite = true)
+        allowMainProcessForTests: Boolean = false,
+        maxClassesPerShard: Int = DEFAULT_MAX_CLASSES_PER_SHARD,
+        maxShardClassBytes: Long = DEFAULT_MAX_SHARD_CLASS_BYTES,
+        isCancelled: () -> Boolean = { false },
+        onShardProgress: ((doneShards: Int, totalShards: Int) -> Unit)? = null,
+    ): Result<File> {
+        val workDir = File(outputDexJar.parentFile ?: toolchainRootDir(), ".dex_work_${System.nanoTime()}")
+        val tmpOut = File(outputDexJar.parentFile ?: toolchainRootDir(), "${outputDexJar.name}.tmp.jar")
+        return try {
+            require(inputJar.isFile) { "Input JAR not found: ${inputJar.absolutePath}" }
+            require(maxClassesPerShard > 0) { "maxClassesPerShard must be > 0" }
+            require(maxShardClassBytes > 0L) { "maxShardClassBytes must be > 0" }
+
+            if (inputJar.length() > LARGE_JAR_ISOLATION_THRESHOLD_BYTES &&
+                !allowMainProcessForTests &&
+                !ForgePalApp.isCompilerProcess(appContext)
+            ) {
+                throw IllegalStateException(
+                    "DEX bootstrap of large compiler JARs must run in the isolated :compiler process.",
+                )
+            }
+
+            outputDexJar.parentFile?.mkdirs()
+            workDir.mkdirs()
+            if (tmpOut.exists()) tmpOut.delete()
+
+            val classShards = mutableListOf<List<String>>()
+            val resourceEntries = mutableListOf<String>()
+
+            ZipFile(inputJar).use { zf ->
+                val currentShard = mutableListOf<String>()
+                var currentShardBytes = 0L
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    if (isCancelled() || Thread.currentThread().isInterrupted) {
+                        throw CancellationException("DEX bootstrap cancelled")
+                    }
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory) continue
+                    val name = entry.name.replace('\\', '/')
+                    if (name == "module-info.class" || name.endsWith("/module-info.class")) continue
+                    if (name.startsWith("META-INF/versions/")) continue
+                    if (isJarSignatureEntry(name)) continue
+
+                    if (name.endsWith(".class", ignoreCase = true)) {
+                        val size = entry.size.coerceAtLeast(0L)
+                        if (currentShard.isNotEmpty() &&
+                            (currentShard.size >= maxClassesPerShard || currentShardBytes + size > maxShardClassBytes)
+                        ) {
+                            classShards += currentShard.toList()
+                            currentShard.clear()
+                            currentShardBytes = 0L
+                        }
+                        currentShard += name
+                        currentShardBytes += size
+                    } else {
+                        resourceEntries += name
+                    }
+                }
+                if (currentShard.isNotEmpty()) {
+                    classShards += currentShard.toList()
+                }
+            }
+
+            if (classShards.isEmpty()) {
+                throw IllegalArgumentException("Input JAR contains no compilable .class entries: ${inputJar.name}")
+            }
+
+            val totalShards = classShards.size
+            var nextDexIndex = 1
+            val buffer = ByteArray(16 * 1024)
+
+            ZipFile(inputJar).use { inputZip ->
+                ZipOutputStream(FileOutputStream(tmpOut)).use { outZip ->
+                    classShards.forEachIndexed { shardIdx, shardNames ->
+                        if (isCancelled() || Thread.currentThread().isInterrupted) {
+                            throw CancellationException("DEX bootstrap cancelled")
+                        }
+                        val shardJar = File(workDir, "shard_$shardIdx.jar")
+                        val shardDexZip = File(workDir, "shard_${shardIdx}_dex.jar")
+                        try {
+                            ZipOutputStream(FileOutputStream(shardJar)).use { shardOut ->
+                                for (entryName in shardNames) {
+                                    val srcEntry = inputZip.getEntry(entryName) ?: continue
+                                    shardOut.putNextEntry(ZipEntry(entryName))
+                                    inputZip.getInputStream(srcEntry).use { zin ->
+                                        while (true) {
+                                            val r = zin.read(buffer)
+                                            if (r <= 0) break
+                                            shardOut.write(buffer, 0, r)
+                                        }
+                                    }
+                                    shardOut.closeEntry()
+                                }
+                            }
+
+                            val cmd = D8Command.builder()
+                                .addProgramFiles(shardJar.toPath())
+                                .setOutput(shardDexZip.toPath(), OutputMode.DexIndexed)
+                                .setMinApiLevel(minSdk)
+                                .build()
+                            D8.run(cmd)
+
+                            ZipFile(shardDexZip).use { dexZip ->
+                                val dexNames = mutableListOf<String>()
+                                val dexEntries = dexZip.entries()
+                                while (dexEntries.hasMoreElements()) {
+                                    val de = dexEntries.nextElement()
+                                    if (!de.isDirectory && de.name.matches(REGEX_DEX_FILE)) {
+                                        dexNames += de.name
+                                    }
+                                }
+                                dexNames.sortBy { dexSortOrder(it) }
+                                for (dn in dexNames) {
+                                    val outName = if (nextDexIndex == 1) "classes.dex" else "classes$nextDexIndex.dex"
+                                    nextDexIndex += 1
+                                    outZip.putNextEntry(ZipEntry(outName))
+                                    dexZip.getInputStream(dexZip.getEntry(dn)).use { din ->
+                                        while (true) {
+                                            val r = din.read(buffer)
+                                            if (r <= 0) break
+                                            outZip.write(buffer, 0, r)
+                                        }
+                                    }
+                                    outZip.closeEntry()
+                                }
+                            }
+                        } finally {
+                            shardJar.delete()
+                            shardDexZip.delete()
+                        }
+
+                        onShardProgress?.invoke(shardIdx + 1, totalShards)
+                        val rt = Runtime.getRuntime()
+                        val used = rt.totalMemory() - rt.freeMemory()
+                        val maxMem = rt.maxMemory().coerceAtLeast(1L)
+                        if (used.toDouble() / maxMem.toDouble() > GC_PRESSURE_THRESHOLD) {
+                            System.gc()
+                        }
+                    }
+
+                    // Preserve non-class resources such as META-INF/services/*
+                    for (resName in resourceEntries) {
+                        if (isCancelled() || Thread.currentThread().isInterrupted) {
+                            throw CancellationException("DEX bootstrap cancelled")
+                        }
+                        val srcEntry = inputZip.getEntry(resName) ?: continue
+                        outZip.putNextEntry(ZipEntry(resName))
+                        inputZip.getInputStream(srcEntry).use { zin ->
+                            while (true) {
+                                val r = zin.read(buffer)
+                                if (r <= 0) break
+                                outZip.write(buffer, 0, r)
+                            }
+                        }
+                        outZip.closeEntry()
+                    }
+                }
+            }
+
+            if (nextDexIndex <= 1) {
+                throw IllegalStateException("Sharded D8 completed without emitting any DEX entries for ${inputJar.name}")
+            }
+
+            if (outputDexJar.exists()) outputDexJar.delete()
+            if (!tmpOut.renameTo(outputDexJar)) {
+                tmpOut.copyTo(outputDexJar, overwrite = true)
+                tmpOut.delete()
+            }
+            outputDexJar.setReadOnly()
+            Result.success(outputDexJar)
+        } catch (ce: CancellationException) {
             tmpOut.delete()
+            Result.failure(ce)
+        } catch (t: Throwable) {
+            tmpOut.delete()
+            Result.failure(t)
+        } finally {
+            workDir.deleteRecursively()
         }
-        outputDexJar.setReadOnly()
-        outputDexJar
     }
 
     fun enqueueDownload(context: Context = appContext) {
@@ -253,6 +446,26 @@ class CompilerToolchainManager(
         )
     }
 
+    fun cancelDownload(context: Context = appContext) {
+        runCatching {
+            WorkManager.getInstance(context).cancelUniqueWork(TOOLCHAIN_WORK_NAME)
+        }
+    }
+
+    fun observeDownloadWork(context: Context = appContext): Flow<List<WorkInfo>>? =
+        runCatching {
+            WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(TOOLCHAIN_WORK_NAME)
+        }.getOrNull()
+
+    private fun isJarSignatureEntry(name: String): Boolean {
+        if (!name.startsWith("META-INF/")) return false
+        val upper = name.uppercase()
+        return upper.endsWith(".SF") || upper.endsWith(".DSA") || upper.endsWith(".RSA") || upper.endsWith(".EC")
+    }
+
+    private fun dexSortOrder(name: String): Int =
+        if (name == "classes.dex") 1 else name.removePrefix("classes").removeSuffix(".dex").toIntOrNull() ?: 999
+
     private fun safeResolve(root: File, relativePath: String): File? {
         val normalized = relativePath.replace('\\', '/')
         if (normalized.startsWith("/") || normalized.contains("..")) return null
@@ -267,6 +480,11 @@ class CompilerToolchainManager(
         const val LIB_AAPT2 = "libaapt2.so"
         const val LIB_ZIPALIGN = "libzipalign.so"
         const val TOOLCHAIN_WORK_NAME = "forgepal_toolchain_download"
+        const val LARGE_JAR_ISOLATION_THRESHOLD_BYTES = 8L * 1024L * 1024L
+        const val DEFAULT_MAX_CLASSES_PER_SHARD = 350
+        const val DEFAULT_MAX_SHARD_CLASS_BYTES = 1_500_000L
+        private const val GC_PRESSURE_THRESHOLD = 0.65
+        private val REGEX_DEX_FILE = Regex("^classes\\d*\\.dex$")
 
         fun dexRelativePath(jarRelativePath: String): String =
             if (jarRelativePath.endsWith(".jar", ignoreCase = true)) {

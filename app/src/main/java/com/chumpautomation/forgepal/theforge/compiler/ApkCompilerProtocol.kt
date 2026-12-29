@@ -35,10 +35,13 @@ object ApkCompilerProtocol {
     const val MSG_START_BUILD = 1001
     const val MSG_CANCEL_BUILD = 1002
     const val MSG_CLEANUP = 1003
+    const val MSG_BOOTSTRAP_DEX = 1004
 
     const val MSG_STAGE_PROGRESS = 2001
     const val MSG_LOG_LINE = 2002
     const val MSG_BUILD_RESULT = 2003
+
+    const val DEX_BOOTSTRAP_BUILD_ID = "dex_bootstrap"
 
     private const val KEY_REQUEST_JSON = "request_json"
     private const val KEY_RESULT_JSON = "result_json"

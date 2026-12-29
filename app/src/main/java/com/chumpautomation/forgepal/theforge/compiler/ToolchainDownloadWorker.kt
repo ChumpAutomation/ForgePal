@@ -4,7 +4,11 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,55 +18,84 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
+/**
+ * Streams and SHA-256-verifies toolchain archives in the background with minimal heap usage.
+ * Never runs D8 or bytecode-to-DEX conversion in the main app process; heavy DEX optimization
+ * runs exclusively inside the isolated `:compiler` process via [ApkCompilerService].
+ */
 class ToolchainDownloadWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        if (runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+            return@withContext Result.failure(
+                workDataOf(
+                    "error" to "Toolchain download stopped after repeated failures. Tap Download to retry or import the offline bundle.",
+                    "phase" to "failed",
+                ),
+            )
+        }
+
         val manager = CompilerToolchainManager(applicationContext)
         val manifest = runCatching { manager.loadManifest() }.getOrElse { err ->
-            return@withContext Result.failure(workDataOf("error" to (err.message ?: "Failed to load toolchain manifest")))
+            if (err is CancellationException) throw err
+            return@withContext Result.failure(
+                workDataOf(
+                    "error" to (err.message ?: "Failed to load toolchain manifest"),
+                    "phase" to "failed",
+                ),
+            )
         }
         val root = manager.toolchainRootDir()
         val total = manifest.artifacts.size.coerceAtLeast(1)
 
         manifest.artifacts.forEachIndexed { index, spec ->
+            currentCoroutineContext().ensureActive()
             setProgress(
                 workDataOf(
                     "artifactId" to spec.id,
                     "completed" to index,
                     "total" to total,
                     "percent" to ((index * 100) / total),
+                    "phase" to "downloading",
                 ),
             )
             val dl = downloadAndVerifyArtifact(spec = spec, toolchainRoot = root)
             if (dl.isFailure) {
-                val msg = dl.exceptionOrNull()?.message ?: "Download failed for ${spec.id}"
-                return@withContext Result.failure(workDataOf("error" to msg, "artifactId" to spec.id))
-            }
-            val finalJar = dl.getOrThrow()
-            if (spec.requiresDexBootstrap) {
-                val dexOut = CompilerToolchainManager.dexFileFor(root, spec.relativePath)
-                if (!dexOut.isFile || dexOut.length() == 0L) {
-                    val dexRes = manager.bootstrapDexArtifact(finalJar, dexOut)
-                    if (dexRes.isFailure) {
-                        val msg = dexRes.exceptionOrNull()?.message ?: "DEX bootstrap failed for ${spec.id}"
-                        return@withContext Result.failure(workDataOf("error" to msg, "artifactId" to spec.id))
-                    }
-                }
+                val err = dl.exceptionOrNull()
+                if (err is CancellationException) throw err
+                val msg = err?.message ?: "Download failed for ${spec.id}"
+                return@withContext Result.failure(
+                    workDataOf(
+                        "error" to msg,
+                        "artifactId" to spec.id,
+                        "phase" to "failed",
+                    ),
+                )
             }
         }
 
-        setProgress(workDataOf("completed" to total, "total" to total, "percent" to 100))
+        setProgress(
+            workDataOf(
+                "completed" to total,
+                "total" to total,
+                "percent" to 100,
+                "phase" to "downloaded",
+            ),
+        )
         Result.success()
     }
 
     companion object {
+        const val MAX_RETRY_ATTEMPTS = 3
+        private const val COPY_BUFFER_BYTES = 16 * 1024
+
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(20L, TimeUnit.SECONDS)
-                .readTimeout(120L, TimeUnit.SECONDS)
+                .readTimeout(60L, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .build()
         }
@@ -73,7 +106,7 @@ class ToolchainDownloadWorker(
             httpClient: OkHttpClient = defaultClient,
             allowInsecureForTests: Boolean = false,
         ): kotlin.Result<File> = withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val normalizedRel = spec.relativePath.replace('\\', '/')
                 require(!normalizedRel.startsWith("/") && !normalizedRel.contains("..")) {
                     "Unsafe artifact relative path: $normalizedRel"
@@ -90,7 +123,7 @@ class ToolchainDownloadWorker(
                         CompilerToolchainManager.verifySha256(finalFile, spec.sha256))
                 ) {
                     finalFile.setReadOnly()
-                    return@runCatching finalFile
+                    return@withContext kotlin.Result.success(finalFile)
                 }
 
                 val urls = buildList {
@@ -103,21 +136,19 @@ class ToolchainDownloadWorker(
                     }
                 }
 
-                val downloadTarget = if (spec.extractEntryPath != null) {
-                    File(finalFile.parentFile, "${finalFile.name}.archive")
-                } else {
-                    finalFile
-                }
                 val partFile = File(finalFile.parentFile, "${finalFile.name}.part")
                 val tmpFile = File(finalFile.parentFile, "${finalFile.name}.tmp")
 
                 var downloaded = false
                 var lastErr: Throwable? = null
                 for (url in urls) {
+                    currentCoroutineContext().ensureActive()
                     try {
                         downloadWithRangeResume(url, partFile, httpClient)
                         downloaded = true
                         break
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (e: HttpRetryableFallbackException) {
                         lastErr = e
                         continue
@@ -130,6 +161,7 @@ class ToolchainDownloadWorker(
                     throw lastErr ?: IOException("Failed to download ${spec.id}")
                 }
 
+                currentCoroutineContext().ensureActive()
                 if (spec.extractEntryPath != null) {
                     if (tmpFile.exists()) tmpFile.delete()
                     try {
@@ -137,9 +169,20 @@ class ToolchainDownloadWorker(
                             val entry = zf.getEntry(spec.extractEntryPath)
                                 ?: throw IOException("Archive missing expected entry '${spec.extractEntryPath}'")
                             zf.getInputStream(entry).use { input ->
-                                FileOutputStream(tmpFile).use { out -> input.copyTo(out) }
+                                FileOutputStream(tmpFile).use { out ->
+                                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                                    while (true) {
+                                        currentCoroutineContext().ensureActive()
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        out.write(buffer, 0, read)
+                                    }
+                                }
                             }
                         }
+                    } catch (ce: CancellationException) {
+                        tmpFile.delete()
+                        throw ce
                     } catch (t: Throwable) {
                         tmpFile.delete()
                         partFile.delete()
@@ -159,7 +202,6 @@ class ToolchainDownloadWorker(
                 ) {
                     tmpFile.delete()
                     partFile.delete()
-                    if (downloadTarget != finalFile) downloadTarget.delete()
                     throw SecurityException("SHA-256 verification failed for artifact '${spec.id}'. Corrupt download deleted.")
                 }
 
@@ -170,11 +212,15 @@ class ToolchainDownloadWorker(
                     tmpFile.delete()
                 }
                 finalFile.setReadOnly()
-                finalFile
+                kotlin.Result.success(finalFile)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                kotlin.Result.failure(t)
             }
         }
 
-        private fun downloadWithRangeResume(
+        private suspend fun downloadWithRangeResume(
             url: String,
             partFile: File,
             httpClient: OkHttpClient,
@@ -187,25 +233,43 @@ class ToolchainDownloadWorker(
                 }
                 .build()
 
-            httpClient.newCall(req).execute().use { res ->
-                when {
-                    res.code == 429 || res.code == 404 || res.code >= 500 -> {
-                        throw HttpRetryableFallbackException("HTTP ${res.code} from $url")
+            val call = httpClient.newCall(req)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
+            try {
+                call.execute().use { res ->
+                    when {
+                        res.code == 429 || res.code == 404 || res.code >= 500 -> {
+                            throw HttpRetryableFallbackException("HTTP ${res.code} from $url")
+                        }
+                        res.code == 416 -> {
+                            partFile.delete()
+                            throw HttpRetryableFallbackException("HTTP 416 Range Not Satisfiable from $url")
+                        }
+                        !res.isSuccessful && res.code != 206 -> {
+                            throw IOException("HTTP ${res.code} downloading $url")
+                        }
                     }
-                    res.code == 416 -> {
-                        // Server says existing bytes are past EOF; reset and let next attempt fetch cleanly
-                        partFile.delete()
-                        throw HttpRetryableFallbackException("HTTP 416 Range Not Satisfiable from $url")
-                    }
-                    !res.isSuccessful && res.code != 206 -> {
-                        throw IOException("HTTP ${res.code} downloading $url")
+                    val append = res.code == 206 && existing > 0L
+                    val input = res.body?.byteStream() ?: throw IOException("Empty response body from $url")
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    FileOutputStream(partFile, append).use { out ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                        }
                     }
                 }
-                val append = res.code == 206 && existing > 0L
-                val input = res.body?.byteStream() ?: throw IOException("Empty response body from $url")
-                FileOutputStream(partFile, append).use { out ->
-                    input.copyTo(out)
-                }
+            } catch (ioe: IOException) {
+                currentCoroutineContext().ensureActive()
+                throw ioe
+            } finally {
+                cancelHandle?.dispose()
             }
         }
 

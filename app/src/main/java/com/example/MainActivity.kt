@@ -877,6 +877,7 @@ private fun ForgePalRoot(
                                 },
                                 orchestrator = theForge.orchestrator,
                                 toolchainManager = theForge.toolchainManager,
+                                compilerClient = theForge.compilerClient,
                                 byoSandboxStore = theForge.byoSandboxStore,
                                 byoSandboxClient = theForge.byoSandboxClient,
                                 releaseKeystoreStore = theForge.releaseKeystoreStore,

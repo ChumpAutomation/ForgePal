@@ -65,6 +65,9 @@ class ApkCompilerService : Service() {
                 ApkCompilerProtocol.MSG_CLEANUP -> {
                     performCleanup()
                 }
+                ApkCompilerProtocol.MSG_BOOTSTRAP_DEX -> {
+                    startBootstrapDex(replyTo)
+                }
                 else -> super.handleMessage(msg)
             }
         }
@@ -159,6 +162,137 @@ class ApkCompilerService : Service() {
         activeJob.set(job)
     }
 
+    private fun startBootstrapDex(replyTo: Messenger?) {
+        val buildId = ApkCompilerProtocol.DEX_BOOTSTRAP_BUILD_ID
+        if (!isBuilding.compareAndSet(false, true)) {
+            sendResult(
+                replyTo,
+                CompilerBuildResult(
+                    buildId = buildId,
+                    success = false,
+                    exitCode = -2,
+                    errorSummary = "Compiler service is busy running build '${activeBuildId.get().orEmpty()}'.",
+                ),
+            )
+            return
+        }
+        activeBuildId.set(buildId)
+        mainHandler.removeCallbacks(idleStopRunnable)
+
+        val job = serviceScope.launch {
+            val startedAt = System.currentTimeMillis()
+            val logBuf = StringBuilder()
+            fun emitLog(line: String, isErr: Boolean = false) {
+                logBuf.appendLine(line)
+                sendMessageSafe(
+                    replyTo,
+                    Message.obtain(null, ApkCompilerProtocol.MSG_LOG_LINE).apply {
+                        data = ApkCompilerProtocol.encodeLogLine(buildId, line, isErr)
+                    },
+                )
+            }
+            fun emitProgress(stageIdx: Int, total: Int, stageName: String, message: String) {
+                sendMessageSafe(
+                    replyTo,
+                    Message.obtain(null, ApkCompilerProtocol.MSG_STAGE_PROGRESS).apply {
+                        data = ApkCompilerProtocol.encodeStageProgress(buildId, stageIdx, total, stageName, message)
+                    },
+                )
+            }
+
+            try {
+                val override = dexBootstrapExecutorProvider
+                if (override != null) {
+                    val result = override(this@ApkCompilerService, ::emitProgress, ::emitLog)
+                    sendResult(replyTo, result)
+                    return@launch
+                }
+
+                val mgr = CompilerToolchainManager(this@ApkCompilerService)
+                val pending = mgr.pendingDexArtifacts()
+                if (pending.isEmpty()) {
+                    emitLog("All downloaded compiler JARs are already DEX-optimized.")
+                    sendResult(
+                        replyTo,
+                        CompilerBuildResult(
+                            buildId = buildId,
+                            success = true,
+                            exitCode = 0,
+                            rawLog = logBuf.toString(),
+                            durationMs = System.currentTimeMillis() - startedAt,
+                        ),
+                    )
+                    return@launch
+                }
+
+                val root = mgr.toolchainRootDir()
+                val totalArtifacts = pending.size
+                pending.forEachIndexed { idx, (spec, jarFile) ->
+                    val dexOut = CompilerToolchainManager.dexFileFor(root, spec.relativePath)
+                    emitProgress(idx + 1, totalArtifacts, "dex_bootstrap", "Optimizing ${spec.id} (${idx + 1}/$totalArtifacts)...")
+                    emitLog("Sharded DEX bootstrap: ${jarFile.name} -> ${dexOut.name}")
+                    val res = mgr.bootstrapDexArtifact(
+                        inputJar = jarFile,
+                        outputDexJar = dexOut,
+                        isCancelled = { activeJob.get()?.isCancelled == true },
+                        onShardProgress = { done, total ->
+                            emitProgress(idx + 1, totalArtifacts, "dex_bootstrap", "Optimizing ${spec.id}: shard $done/$total")
+                        },
+                    )
+                    if (res.isFailure) {
+                        val err = res.exceptionOrNull()
+                        val msg = err?.message ?: "DEX bootstrap failed for ${spec.id}"
+                        emitLog(msg, true)
+                        sendResult(
+                            replyTo,
+                            CompilerBuildResult(
+                                buildId = buildId,
+                                success = false,
+                                exitCode = -1,
+                                errorSummary = msg,
+                                rawLog = logBuf.toString(),
+                                durationMs = System.currentTimeMillis() - startedAt,
+                            ),
+                        )
+                        return@launch
+                    }
+                    emitLog("Optimized ${dexOut.name} (${dexOut.length()} bytes)")
+                }
+
+                sendResult(
+                    replyTo,
+                    CompilerBuildResult(
+                        buildId = buildId,
+                        success = true,
+                        exitCode = 0,
+                        rawLog = logBuf.toString(),
+                        durationMs = System.currentTimeMillis() - startedAt,
+                    ),
+                )
+            } catch (t: Throwable) {
+                emitLog(t.message ?: t.javaClass.simpleName, true)
+                sendResult(
+                    replyTo,
+                    CompilerBuildResult(
+                        buildId = buildId,
+                        success = false,
+                        exitCode = -1,
+                        errorSummary = t.message ?: t.javaClass.simpleName,
+                        rawLog = logBuf.toString(),
+                        durationMs = System.currentTimeMillis() - startedAt,
+                    ),
+                )
+            } finally {
+                activeBuildId.set(null)
+                activeJob.set(null)
+                isBuilding.set(false)
+                performCleanup()
+                if (!isBound.get()) scheduleIdleStop()
+            }
+        }
+        activeJob.set(job)
+    }
+
     private fun performCleanup() {
         runCatching {
             val tmpDir = File(cacheDir, COMPILER_TMP_DIR)
@@ -214,6 +348,15 @@ class ApkCompilerService : Service() {
 
         @Volatile
         var buildExecutorProvider: ((Service) -> CompilerBuildExecutor)? = null
+
+        @Volatile
+        var dexBootstrapExecutorProvider: (
+            suspend (
+                service: Service,
+                onProgress: (Int, Int, String, String) -> Unit,
+                onLogLine: (String, Boolean) -> Unit,
+            ) -> CompilerBuildResult
+        )? = null
     }
 }
 

@@ -86,11 +86,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.work.WorkInfo
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chumpautomation.forgepal.theforge.ForgeProjectType
 import com.chumpautomation.forgepal.theforge.ForgeWorkspacePaths
 import com.chumpautomation.forgepal.theforge.WorkspaceMeta
 import com.chumpautomation.forgepal.theforge.WorkspaceStatus
+import com.chumpautomation.forgepal.theforge.compiler.ApkCompilerClient
 import com.chumpautomation.forgepal.theforge.compiler.ApkInstallAction
 import com.chumpautomation.forgepal.theforge.compiler.ApkInstallHelper
 import com.chumpautomation.forgepal.theforge.compiler.CompilerToolchainManager
@@ -130,6 +132,7 @@ fun TheForgeScreen(
     onOpenGitHubSettings: (() -> Unit)? = null,
     orchestrator: ForgeOrchestrator? = null,
     toolchainManager: CompilerToolchainManager? = null,
+    compilerClient: ApkCompilerClient? = null,
     byoSandboxStore: ByoSandboxStore? = null,
     byoSandboxClient: ByoSandboxClient? = null,
     releaseKeystoreStore: ReleaseKeystoreStore? = null,
@@ -150,6 +153,9 @@ fun TheForgeScreen(
     var showExecutionSheet by remember { mutableStateOf(false) }
     var pendingDeleteWorkspace by remember { mutableStateOf<WorkspaceMeta?>(null) }
     var toolchainStatus by remember { mutableStateOf<ToolchainStatus?>(null) }
+    var downloadWorkInfo by remember { mutableStateOf<WorkInfo?>(null) }
+    var isOptimizingDex by remember { mutableStateOf(false) }
+    var optimizeDexStatus by remember { mutableStateOf<String?>(null) }
 
     val offlineImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -186,6 +192,22 @@ fun TheForgeScreen(
         }
         if (toolchainManager != null) {
             toolchainStatus = withContext(Dispatchers.IO) { toolchainManager.inspectStatus() }
+        }
+    }
+
+    LaunchedEffect(toolchainManager) {
+        val mgr = toolchainManager ?: return@LaunchedEffect
+        val flow = mgr.observeDownloadWork(context) ?: return@LaunchedEffect
+        runCatching {
+            flow.collect { infos ->
+                val latest = infos.lastOrNull { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED }
+                    ?: infos.lastOrNull()
+                val prevState = downloadWorkInfo?.state
+                downloadWorkInfo = latest
+                if (latest?.state != prevState && latest?.state?.isFinished == true) {
+                    toolchainStatus = withContext(Dispatchers.IO) { mgr.inspectStatus() }
+                }
+            }
         }
     }
 
@@ -371,10 +393,44 @@ fun TheForgeScreen(
                         pendingDeleteWorkspace = meta
                     },
                     toolchainStatus = toolchainStatus,
+                    downloadWorkInfo = downloadWorkInfo,
+                    isOptimizingDex = isOptimizingDex,
+                    optimizeDexStatus = optimizeDexStatus,
                     onDownloadToolchain = {
                         toolchainManager?.enqueueDownload(context)
                         coroutineScope.launch {
                             snackbarHostState.showSnackbar("Toolchain download queued via WorkManager.")
+                        }
+                    },
+                    onCancelToolchainDownload = {
+                        toolchainManager?.cancelDownload(context)
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar("Toolchain download cancelled.")
+                        }
+                    },
+                    onOptimizeCompilerDex = {
+                        if (compilerClient != null && !isOptimizingDex) {
+                            isOptimizingDex = true
+                            optimizeDexStatus = "Starting isolated :compiler DEX optimization..."
+                            coroutineScope.launch {
+                                val res = compilerClient.bootstrapToolchainDex(
+                                    onProgress = { _, _, _, msg ->
+                                        optimizeDexStatus = msg
+                                    },
+                                )
+                                isOptimizingDex = false
+                                toolchainStatus = toolchainManager?.let { mgr ->
+                                    withContext(Dispatchers.IO) { mgr.inspectStatus() }
+                                }
+                                if (res.success) {
+                                    optimizeDexStatus = "Compiler DEX optimization complete."
+                                    snackbarHostState.showSnackbar("On-device compiler optimized in :compiler process.")
+                                } else {
+                                    val msg = res.errorSummary ?: "DEX optimization failed."
+                                    optimizeDexStatus = msg
+                                    snackbarHostState.showSnackbar(msg)
+                                }
+                            }
                         }
                     },
                     onImportOfflineToolchain = {
@@ -790,7 +846,12 @@ private fun ActiveForgeDashboard(
     pushingWorkspaceId: String? = null,
     onRequestPushWorkspace: ((WorkspaceMeta) -> Unit)? = null,
     toolchainStatus: ToolchainStatus? = null,
+    downloadWorkInfo: WorkInfo? = null,
+    isOptimizingDex: Boolean = false,
+    optimizeDexStatus: String? = null,
     onDownloadToolchain: () -> Unit = {},
+    onCancelToolchainDownload: () -> Unit = {},
+    onOptimizeCompilerDex: () -> Unit = {},
     onImportOfflineToolchain: () -> Unit = {},
     onOpenByoSandbox: () -> Unit = {},
     onOpenExecutionSheet: (projectName: String, prompt: String, transport: VerifyTransport) -> Unit = { _, _, _ -> },
@@ -906,11 +967,25 @@ private fun ActiveForgeDashboard(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
+                            val isDownloading = downloadWorkInfo?.state == WorkInfo.State.RUNNING ||
+                                downloadWorkInfo?.state == WorkInfo.State.ENQUEUED
+                            val dlPercent = downloadWorkInfo?.progress?.getInt("percent", 0) ?: 0
+                            val dlArtifact = downloadWorkInfo?.progress?.getString("artifactId").orEmpty()
+                            val needsDexOnly = toolchainStatus != null &&
+                                !toolchainStatus.allArtifactsReady &&
+                                toolchainStatus.missingArtifacts.any { it.endsWith(":dex") }
+
                             toolchainStatus?.let { ts ->
                                 val summary = buildString {
                                     append("ABI arm64: ${if (ts.nativeAbiSupported) "OK" else "UNSUPPORTED"}")
                                     append(" · Binaries: ${if (ts.nativeBinariesPresent) "READY" else "MISSING"}")
-                                    append(" · Artifacts: ${if (ts.allArtifactsReady) "READY" else "${ts.missingArtifacts.size} missing"}")
+                                    append(
+                                        " · Artifacts: " + when {
+                                            ts.allArtifactsReady -> "READY"
+                                            ts.jarsDownloaded -> "DEX OPTIMIZATION NEEDED"
+                                            else -> "${ts.missingArtifacts.size} missing"
+                                        },
+                                    )
                                 }
                                 Text(
                                     text = summary,
@@ -923,13 +998,61 @@ private fun ActiveForgeDashboard(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            if (isDownloading) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    LinearProgressIndicator(
+                                        progress = { (dlPercent / 100f).coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Text(
+                                        text = if (dlArtifact.isNotBlank()) {
+                                            "Downloading $dlArtifact ($dlPercent%)..."
+                                        } else {
+                                            "Downloading toolchain ($dlPercent%)..."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (isOptimizingDex || !optimizeDexStatus.isNullOrBlank()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (isOptimizingDex) {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    }
+                                    optimizeDexStatus?.let { status ->
+                                        Text(
+                                            text = status,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 if (toolchainStatus != null && !toolchainStatus.allArtifactsReady) {
-                                    OutlinedButton(onClick = onDownloadToolchain) {
-                                        Text("Download Toolchain")
+                                    if (isDownloading) {
+                                        OutlinedButton(
+                                            onClick = onCancelToolchainDownload,
+                                            modifier = Modifier.testTag("theforge_cancel_toolchain_download"),
+                                        ) {
+                                            Text("Cancel Download")
+                                        }
+                                    } else {
+                                        OutlinedButton(onClick = onDownloadToolchain) {
+                                            Text("Download Toolchain")
+                                        }
+                                    }
+                                    if (needsDexOnly && !isOptimizingDex) {
+                                        Button(
+                                            onClick = onOptimizeCompilerDex,
+                                            modifier = Modifier.testTag("theforge_optimize_compiler_dex"),
+                                        ) {
+                                            Text("Optimize Compiler (:compiler)")
+                                        }
                                     }
                                     OutlinedButton(onClick = onImportOfflineToolchain) {
                                         Text("Import Offline .zip")

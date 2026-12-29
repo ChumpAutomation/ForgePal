@@ -157,6 +157,47 @@ class ApkCompilerClient(
         }
     }
 
+    suspend fun bootstrapToolchainDex(
+        onProgress: (stageIndex: Int, totalStages: Int, stageName: String, message: String) -> Unit = { _, _, _, _ -> },
+        onLogLine: (line: String, isError: Boolean) -> Unit = { _, _ -> },
+    ): CompilerBuildResult = mutex.withLock {
+        val buildId = ApkCompilerProtocol.DEX_BOOTSTRAP_BUILD_ID
+        mainHandler.removeCallbacks(idleUnbindRunnable)
+        val resultDeferred = CompletableDeferred<CompilerBuildResult>()
+        activeBuildId.set(buildId)
+        activeDeferred.set(resultDeferred)
+        activeProgressCb.set(onProgress)
+        activeLogCb.set(onLogLine)
+
+        try {
+            val remote = ensureBound()
+            val msg = Message.obtain(null, ApkCompilerProtocol.MSG_BOOTSTRAP_DEX).apply {
+                replyTo = replyMessenger
+                data = ApkCompilerProtocol.encodeCancelBuild(buildId)
+            }
+            remote.send(msg)
+            resultDeferred.await()
+        } catch (t: Throwable) {
+            if (!resultDeferred.isCompleted) {
+                CompilerBuildResult(
+                    buildId = buildId,
+                    success = false,
+                    exitCode = -1,
+                    errorSummary = t.message ?: OOM_DISCONNECT_MESSAGE,
+                    rawLog = t.message ?: OOM_DISCONNECT_MESSAGE,
+                )
+            } else {
+                resultDeferred.await()
+            }
+        } finally {
+            activeBuildId.set(null)
+            activeDeferred.set(null)
+            activeProgressCb.set(null)
+            activeLogCb.set(null)
+            scheduleIdleUnbind()
+        }
+    }
+
     fun cancelBuild(buildId: String) {
         val remote = serviceMessenger ?: return
         runCatching {

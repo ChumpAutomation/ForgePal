@@ -1102,7 +1102,7 @@ class ForgePalViewModel(
     }
 
     fun selectChatLocalModel(model: ModelEntity) {
-        val persona = resolveActivePersona()
+        val persona = personaToneDebouncer.effectivePersona(resolveActivePersona())
         lastUsedLocalModelId = model.id
         onActivePersonaChanged?.invoke(persona.id)
         onLastUsedModelChanged?.invoke(InferenceProvider.LOCAL, model.id, null)
@@ -1119,7 +1119,7 @@ class ForgePalViewModel(
     }
 
     fun selectChatCloudProfile(profile: ApiProfile) {
-        val persona = resolveActivePersona()
+        val persona = personaToneDebouncer.effectivePersona(resolveActivePersona())
         if (persona.isAirGapped) {
             viewModelScope.launch { _messages.emit("Persona '${persona.name}' is Air-Gapped.") }
             return
@@ -1137,7 +1137,7 @@ class ForgePalViewModel(
     }
 
     fun setActivePersonaGovernance(mode: GovernanceMode) {
-        val persona = resolveActivePersona()
+        val persona = personaToneDebouncer.effectivePersona(resolveActivePersona())
         viewModelScope.launch {
             personaRepository.upsertPersona(persona.copy(governanceMode = mode))
             _messages.emit("ForgeGate set to ${mode.name} for ${persona.name}.")
@@ -1412,11 +1412,8 @@ class ForgePalViewModel(
                                 }
                             }
                             toolResults += event.toolName to resultText
-                            if (thinkState.phase == com.example.ui.chat.ThinkStreamPhase.THINKING) {
-                                thinkState = com.example.ui.chat.ThinkStreamReducer.finalize(thinkState)
-                            }
                             buffer.append(note)
-                            thinkState = com.example.ui.chat.ThinkStreamReducer.reduce(thinkState, note)
+                            thinkState = com.example.ui.chat.ThinkStreamReducer.appendRawVisible(thinkState, note)
                             publishStreamState()
                         }
 
@@ -1450,9 +1447,12 @@ class ForgePalViewModel(
                     val toolSummary = toolResults.joinToString("\n") { (name, result) ->
                         "Tool `$name` returned:\n$result"
                     }
+                    val sanitizedVisible = com.example.ui.chat.ThinkStreamReducer
+                        .stripRawThinkTags(stripStopTokens(thinkState.visibleAnswer))
+                        .trim()
                     val followUpHistory = historyTurns + listOf(
                         ChatTurn(role = "user", content = clean),
-                        ChatTurn(role = "assistant", content = thinkState.visibleAnswer.trim()),
+                        ChatTurn(role = "assistant", content = sanitizedVisible),
                     )
                     val followUpSystemPrompt = listOf(persona.systemPrompt.trim(), toneDirective)
                         .filter { it.isNotBlank() }
@@ -1501,7 +1501,10 @@ class ForgePalViewModel(
                 if (thinkState.visibleAnswer.isEmpty() && thinkState.reasoningText.isEmpty()) {
                     val abortedText = "_Generation aborted._"
                     buffer.append(abortedText)
-                    thinkState = com.example.ui.chat.ThinkStreamReducer.reduce(thinkState, abortedText)
+                    thinkState = com.example.ui.chat.ThinkStreamReducer.appendRawVisible(
+                        thinkState.copy(pendingTagBuffer = ""),
+                        abortedText,
+                    )
                 }
             } catch (t: Throwable) {
                 errorMessage = "Connection or runtime error (${t.javaClass.simpleName}). Partial output preserved."
@@ -1513,22 +1516,6 @@ class ForgePalViewModel(
                 val finalReasoning = com.example.ui.chat.ThinkStreamReducer
                     .stripRawThinkTags(stripStopTokens(finalized.reasoningText))
                     .trim()
-                if (finalVisible.isNotEmpty() || finalReasoning.isNotEmpty()) {
-                    chatRepository.appendMessage(
-                        ChatMessageEntity(
-                            sessionId = sessionId,
-                            role = MessageRole.ASSISTANT,
-                            content = finalVisible,
-                            tokenCount = genTokens.takeIf { it > 0 } ?: ((finalVisible.length + finalReasoning.length) / 4),
-                            costUsd = costUsd,
-                            toolCallJson = com.example.ui.chat.AssistantMessageMetadata.encodeReasoning(
-                                reasoning = finalReasoning,
-                                isUnclosed = finalized.isUnclosedAtEnd,
-                            ),
-                            governanceStatus = govStatus,
-                        ),
-                    )
-                }
                 // Parse optional small-model tool proposals into a confirmation card (NEVER execute silently)
                 val parsedProposal = if (androidAppBridge != null && finalVisible.isNotEmpty()) {
                     com.example.core.tools.ToolCallParser.parse(finalVisible)
@@ -1547,6 +1534,24 @@ class ForgePalViewModel(
                         lastFailedPrompt = if (errorMessage != null) clean else null,
                         pendingToolPreview = parsedProposal,
                     )
+                }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if (finalVisible.isNotEmpty() || finalReasoning.isNotEmpty()) {
+                        chatRepository.appendMessage(
+                            ChatMessageEntity(
+                                sessionId = sessionId,
+                                role = MessageRole.ASSISTANT,
+                                content = finalVisible,
+                                tokenCount = genTokens.takeIf { it > 0 } ?: ((finalVisible.length + finalReasoning.length) / 4),
+                                costUsd = costUsd,
+                                toolCallJson = com.example.ui.chat.AssistantMessageMetadata.encodeReasoning(
+                                    reasoning = finalReasoning,
+                                    isUnclosed = finalized.isUnclosedAtEnd,
+                                ),
+                                governanceStatus = govStatus,
+                            ),
+                        )
+                    }
                 }
                 refreshTelemetry()
             }
@@ -1940,6 +1945,17 @@ class ForgePalViewModel(
     }
 
     override fun onCleared() {
+        val pendingSnapshot = personaToneDebouncer.pendingByPersona.value
+        if (pendingSnapshot.isNotEmpty() && personaCatalogRepository != null) {
+            val repo = personaCatalogRepository
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                pendingSnapshot.forEach { (personaId, values) ->
+                    runCatching {
+                        repo.updateToneSliders(personaId, values.sarcasm, values.verbosity, values.chaos)
+                    }
+                }
+            }
+        }
         chatStreamJob?.cancel()
         providerRouter.abortAll()
         voiceSessionManager.stopSession()

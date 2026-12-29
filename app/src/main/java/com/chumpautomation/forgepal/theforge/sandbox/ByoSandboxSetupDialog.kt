@@ -39,10 +39,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+
+private val PairingJson = Json { ignoreUnknownKeys = true }
 
 @Composable
 fun ByoSandboxSetupDialog(
@@ -73,22 +76,24 @@ fun ByoSandboxSetupDialog(
     var isSyncing by remember { mutableStateOf(false) }
     var syncState by remember { mutableStateOf<SandboxBootstrapState>(SandboxBootstrapState.Idle) }
     var didCompleteSaveAndSync by remember { mutableStateOf(false) }
+    var activeSyncJob by remember { mutableStateOf<Job?>(null) }
 
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
-    fun launchSync(closeOnSuccess: Boolean = false) {
+    fun launchSync() {
         val bootstrapper = onBootstrapToolchain ?: return
         if (isSyncing) return
         isSyncing = true
         isError = false
         syncState = SandboxBootstrapState.Packaging
         statusText = "Preparing compiler & signer bundle..."
-        scope.launch {
+        val job = scope.launch {
             val res = bootstrapper(serverUrl, apiToken, allowHttpOnLan) { next ->
                 syncState = next
             }
             isSyncing = false
+            activeSyncJob = null
             res.fold(
                 onSuccess = { synced ->
                     isError = false
@@ -96,9 +101,6 @@ fun ByoSandboxSetupDialog(
                     didCompleteSaveAndSync = true
                     val modeLabel = if (synced.skippedUpload) "Up to date (upload skipped)" else "Uploaded & SHA-256 verified"
                     statusText = "$modeLabel · Compiler ${synced.compilerVersion} · Signer ${synced.signerVersion} · SHA-256 ${synced.bundleSha256.take(12)}"
-                    if (closeOnSuccess) {
-                        // Keep dialog open briefly/explicitly on Done so exact synced versions & hash remain visible.
-                    }
                 },
                 onFailure = { err ->
                     isError = true
@@ -111,6 +113,7 @@ fun ByoSandboxSetupDialog(
                 },
             )
         }
+        activeSyncJob = job
     }
 
     AlertDialog(
@@ -216,43 +219,35 @@ fun ByoSandboxSetupDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
 
+                        // Active/latest sync state ALWAYS takes precedence over previously persisted metadata
                         val persistedMeta = initialConfig.syncMetadata
-                        val syncedNow = syncState as? SandboxBootstrapState.Synced
-                        when {
-                            syncedNow != null -> {
+                        when (val current = syncState) {
+                            is SandboxBootstrapState.Synced -> {
                                 Text(
-                                    text = "Synced compiler: ${syncedNow.compilerVersion}\nSigner: ${syncedNow.signerVersion}\nSHA-256: ${syncedNow.bundleSha256}",
+                                    text = "Synced compiler: ${current.compilerVersion}\nSigner: ${current.signerVersion}\nSHA-256: ${current.bundleSha256}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.testTag("byo_sandbox_sync_status"),
                                 )
                             }
-                            persistedMeta.matchesServer(serverUrl) -> {
-                                Text(
-                                    text = "Last synced compiler: ${persistedMeta.compilerVersion}\nSigner: ${persistedMeta.signerVersion}\nSHA-256: ${persistedMeta.bundleSha256}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.testTag("byo_sandbox_sync_status"),
-                                )
-                            }
-                            syncState is SandboxBootstrapState.Uploading -> {
-                                val up = syncState as SandboxBootstrapState.Uploading
+                            is SandboxBootstrapState.Uploading -> {
                                 LinearProgressIndicator(
-                                    progress = { up.fraction },
+                                    progress = { current.fraction },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                                 Text(
-                                    text = up.message,
+                                    text = current.message,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.testTag("byo_sandbox_sync_status"),
                                 )
                             }
-                            syncState is SandboxBootstrapState.Packaging ||
-                                syncState is SandboxBootstrapState.CheckingVersion ||
-                                syncState is SandboxBootstrapState.Verifying -> {
+                            is SandboxBootstrapState.Packaging,
+                            is SandboxBootstrapState.CheckingVersion,
+                            is SandboxBootstrapState.Verifying,
+                            -> {
                                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                val phaseLabel = when (syncState) {
+                                val phaseLabel = when (current) {
                                     is SandboxBootstrapState.Packaging -> "Packaging compiler & signer bundle..."
                                     is SandboxBootstrapState.CheckingVersion -> "Checking remote version (idempotent)..."
                                     else -> "Verifying server SHA-256 receipt..."
@@ -264,14 +259,23 @@ fun ByoSandboxSetupDialog(
                                     modifier = Modifier.testTag("byo_sandbox_sync_status"),
                                 )
                             }
-                            syncState is SandboxBootstrapState.Failed -> {
-                                val fail = syncState as SandboxBootstrapState.Failed
+                            is SandboxBootstrapState.Failed -> {
                                 Text(
-                                    text = fail.message,
+                                    text = current.message,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.testTag("byo_sandbox_sync_status"),
                                 )
+                            }
+                            SandboxBootstrapState.Idle -> {
+                                if (persistedMeta.matchesServer(serverUrl)) {
+                                    Text(
+                                        text = "Last synced compiler: ${persistedMeta.compilerVersion}\nSigner: ${persistedMeta.signerVersion}\nSHA-256: ${persistedMeta.bundleSha256}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("byo_sandbox_sync_status"),
+                                    )
+                                }
                             }
                         }
 
@@ -301,13 +305,13 @@ fun ByoSandboxSetupDialog(
                         onClick = {
                             val pasted = clipboard.getText()?.text.orEmpty()
                             runCatching {
-                                val obj = Json { ignoreUnknownKeys = true }
-                                    .parseToJsonElement(pasted.trim()).jsonObject
+                                val obj = PairingJson.parseToJsonElement(pasted.trim()).jsonObject
                                 val u = obj["serverUrl"]?.jsonPrimitive?.content.orEmpty()
                                 val t = obj["apiToken"]?.jsonPrimitive?.content.orEmpty()
                                 require(u.isNotBlank() && t.isNotBlank())
                                 serverUrl = u
                                 apiToken = t
+                                didCompleteSaveAndSync = false
                             }.onSuccess {
                                 isError = false
                                 statusText = "Loaded Pairing JSON from clipboard."
@@ -350,7 +354,7 @@ fun ByoSandboxSetupDialog(
                 if (onBootstrapToolchain != null) {
                     OutlinedButton(
                         enabled = !isSyncing && !isTesting && serverUrl.isNotBlank() && apiToken.isNotBlank(),
-                        onClick = { launchSync(closeOnSuccess = false) },
+                        onClick = { launchSync() },
                         modifier = Modifier.testTag("byo_sandbox_sync_button"),
                     ) {
                         Text(
@@ -381,27 +385,35 @@ fun ByoSandboxSetupDialog(
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (initialConfig.isConfigured && !isSyncing) {
+                if (isSyncing) {
                     TextButton(
                         onClick = {
-                            onClear()
-                            serverUrl = ""
-                            apiToken = ""
-                            displayName = ""
-                            syncState = SandboxBootstrapState.Idle
-                            didCompleteSaveAndSync = false
-                            isError = false
-                            statusText = "Disconnected and cleared credentials."
+                            activeSyncJob?.cancel()
                         },
+                        modifier = Modifier.testTag("byo_sandbox_cancel_sync_button"),
                     ) {
-                        Text("Disconnect", color = MaterialTheme.colorScheme.error)
+                        Text("Cancel Sync", color = MaterialTheme.colorScheme.error)
                     }
-                }
-                TextButton(
-                    enabled = !isSyncing,
-                    onClick = onDismiss,
-                ) {
-                    Text(if (syncState is SandboxBootstrapState.Failed) "Keep Local Fallback" else "Cancel")
+                } else {
+                    if (initialConfig.isConfigured) {
+                        TextButton(
+                            onClick = {
+                                onClear()
+                                serverUrl = ""
+                                apiToken = ""
+                                displayName = ""
+                                syncState = SandboxBootstrapState.Idle
+                                didCompleteSaveAndSync = false
+                                isError = false
+                                statusText = "Disconnected and cleared credentials."
+                            },
+                        ) {
+                            Text("Disconnect", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text(if (syncState is SandboxBootstrapState.Failed) "Keep Local Fallback" else "Cancel")
+                    }
                 }
             }
         },
@@ -425,7 +437,7 @@ fun ByoSandboxSetupDialog(
                         onSuccess = { saved ->
                             serverUrl = saved.serverUrl
                             if (autoSyncOnSave && onBootstrapToolchain != null) {
-                                launchSync(closeOnSuccess = false)
+                                launchSync()
                             } else {
                                 onDismiss()
                             }

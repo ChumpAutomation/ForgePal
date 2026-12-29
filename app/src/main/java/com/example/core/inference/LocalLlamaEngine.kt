@@ -198,7 +198,8 @@ class LocalLlamaEngine(
 
         val fullText = builder.toString()
         if (detectToolCalls && code == LlamaJniBridge.STATUS_OK) {
-            ToolCallGrammar.parseToolCallProposal(fullText)?.let { proposal ->
+            val visibleOnly = com.example.ui.chat.ThinkStreamReducer.parseComplete(fullText).visibleAnswer
+            ToolCallGrammar.parseToolCallProposal(visibleOnly)?.let { proposal ->
                 trySend(proposal)
             }
         }

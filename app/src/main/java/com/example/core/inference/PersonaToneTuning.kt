@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -18,9 +20,9 @@ data class PersonaToneValues(
     val chaos: Float,
 ) {
     fun clamped(): PersonaToneValues = copy(
-        sarcasm = sarcasm.coerceIn(0f, 1f),
-        verbosity = verbosity.coerceIn(0f, 1f),
-        chaos = chaos.coerceIn(0f, 1f),
+        sarcasm = if (sarcasm.isNaN()) PersonaToneTuning.DEFAULT_SARCASM else sarcasm.coerceIn(0f, 1f),
+        verbosity = if (verbosity.isNaN()) PersonaToneTuning.DEFAULT_VERBOSITY else verbosity.coerceIn(0f, 1f),
+        chaos = if (chaos.isNaN()) PersonaToneTuning.DEFAULT_CHAOS else chaos.coerceIn(0f, 1f),
     )
 }
 
@@ -38,11 +40,14 @@ object PersonaToneTuning {
             abs(persona.toneVerbosity - DEFAULT_VERBOSITY) < 0.01f &&
             abs(persona.toneChaos - DEFAULT_CHAOS) < 0.01f
 
-    fun effectiveTemperature(persona: PersonaEntity): Float =
-        (persona.temperature + persona.toneChaos.coerceIn(0f, 1f) * 0.45f).coerceIn(0.1f, 1.35f)
+    fun effectiveTemperature(persona: PersonaEntity): Float {
+        val base = if (persona.temperature.isNaN()) 0.6f else persona.temperature
+        val chaos = if (persona.toneChaos.isNaN()) 0f else persona.toneChaos.coerceIn(0f, 1f)
+        return (base + chaos * 0.45f).coerceIn(0.1f, 1.35f)
+    }
 
     fun effectiveMaxTokens(persona: PersonaEntity): Int {
-        val v = persona.toneVerbosity.coerceIn(0f, 1f)
+        val v = if (persona.toneVerbosity.isNaN()) DEFAULT_VERBOSITY else persona.toneVerbosity.coerceIn(0f, 1f)
         val rawTarget = if (v <= 0.5f) {
             256f + (v / 0.5f) * (1024f - 256f)
         } else {
@@ -54,9 +59,9 @@ object PersonaToneTuning {
 
     fun buildToneDirective(persona: PersonaEntity): String {
         if (isNeutral(persona)) return ""
-        val sarcasm = persona.toneSarcasm.coerceIn(0f, 1f)
-        val verbosity = persona.toneVerbosity.coerceIn(0f, 1f)
-        val chaos = persona.toneChaos.coerceIn(0f, 1f)
+        val sarcasm = if (persona.toneSarcasm.isNaN()) DEFAULT_SARCASM else persona.toneSarcasm.coerceIn(0f, 1f)
+        val verbosity = if (persona.toneVerbosity.isNaN()) DEFAULT_VERBOSITY else persona.toneVerbosity.coerceIn(0f, 1f)
+        val chaos = if (persona.toneChaos.isNaN()) DEFAULT_CHAOS else persona.toneChaos.coerceIn(0f, 1f)
 
         val sarcasmNote = when {
             sarcasm < 0.2f -> "straightforward and earnest"
@@ -90,8 +95,8 @@ object PersonaToneTuning {
 }
 
 /**
- * Per-persona debouncer ensuring rapid slider drags coalesce cleanly into a single DB write
- * and switching personas mid-debounce always commits to the original personaId.
+ * Per-persona debouncer ensuring rapid slider drags coalesce cleanly into a single DB write,
+ * commits are serialized per personaId, and switching personas mid-debounce commits to the original ID.
  */
 class PersonaToneDebouncer(
     private val scope: CoroutineScope,
@@ -102,6 +107,7 @@ class PersonaToneDebouncer(
     val pendingByPersona: StateFlow<Map<String, PersonaToneValues>> = _pendingByPersona.asStateFlow()
 
     private val jobs = mutableMapOf<String, Job>()
+    private val mutexes = mutableMapOf<String, Mutex>()
     private val lock = Any()
 
     fun schedule(personaId: String, sarcasm: Float, verbosity: Float, chaos: Float) {
@@ -117,21 +123,18 @@ class PersonaToneDebouncer(
     }
 
     fun flushNow(personaId: String? = null) {
-        val toFlush: List<Pair<String, PersonaToneValues>> = synchronized(lock) {
+        synchronized(lock) {
             val ids = if (personaId != null) {
                 listOfNotNull(personaId.takeIf { _pendingByPersona.value.containsKey(it) })
             } else {
                 _pendingByPersona.value.keys.toList()
             }
-            ids.mapNotNull { id ->
+            ids.forEach { id ->
                 jobs.remove(id)?.cancel()
-                val vals = _pendingByPersona.value[id] ?: return@mapNotNull null
-                id to vals
-            }
-        }
-        toFlush.forEach { (id, vals) ->
-            scope.launch {
-                commitPendingInternal(id, vals)
+                val vals = _pendingByPersona.value[id] ?: return@forEach
+                jobs[id] = scope.launch {
+                    commitPendingInternal(id, vals)
+                }
             }
         }
     }
@@ -160,11 +163,13 @@ class PersonaToneDebouncer(
     }
 
     private suspend fun commitPendingInternal(personaId: String, values: PersonaToneValues) {
-        try {
-            onCommit(personaId, values)
-        } finally {
+        val mutex = synchronized(lock) { mutexes.getOrPut(personaId) { Mutex() } }
+        mutex.withLock {
+            val latest = synchronized(lock) { _pendingByPersona.value[personaId] } ?: return
+            if (latest != values) return
+            onCommit(personaId, latest)
             synchronized(lock) {
-                if (_pendingByPersona.value[personaId] == values) {
+                if (_pendingByPersona.value[personaId] == latest) {
                     _pendingByPersona.update { it - personaId }
                 }
                 if (jobs[personaId]?.isCompleted == true) {

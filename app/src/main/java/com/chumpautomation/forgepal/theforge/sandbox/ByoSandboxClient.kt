@@ -28,6 +28,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -44,6 +45,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.net.UnknownHostException
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -53,18 +56,34 @@ data class SandboxHealthInfo(
     val cacheWarmed: Boolean = false,
 )
 
+private object SandboxRequestContext {
+    val scheme = ThreadLocal<String?>()
+}
+
+/**
+ * Prevents DNS-rebinding TOCTOU attacks by enforcing cleartext LAN-only checks and
+ * Air-Gap boundaries on the exact same resolved InetAddress list passed to OkHttp's socket connect.
+ */
 class LanCleartextGuardInterceptor(
     private val dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val req = chain.request()
-        if (req.url.scheme.equals("http", ignoreCase = true)) {
-            val base = "http://${req.url.host}:${req.url.port}"
+        val scheme = req.url.scheme.lowercase()
+        if (scheme == "http") {
+            val formattedHost = if (':' in req.url.host) "[${req.url.host}]" else req.url.host
+            val base = "http://$formattedHost:${req.url.port}"
             if (LanHostValidator.validateLanBaseUrl(base, dnsResolver) == null) {
                 throw IOException("Blocked cleartext HTTP request to non-LAN host: ${req.url.host}")
             }
         }
-        return chain.proceed(req)
+        val prev = SandboxRequestContext.scheme.get()
+        SandboxRequestContext.scheme.set(scheme)
+        return try {
+            chain.proceed(req)
+        } finally {
+            SandboxRequestContext.scheme.set(prev)
+        }
     }
 }
 
@@ -76,12 +95,39 @@ class ByoSandboxClient(
     private val stagingRootDir: File? = null,
     private val maxBootstrapUploadAttempts: Int = 3,
     private val dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
-    private val httpClient: OkHttpClient = defaultHttpClient(dnsResolver),
+    httpClient: OkHttpClient? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val resolvedHttpClient: OkHttpClient = httpClient ?: defaultHttpClient(
+        dnsResolver = dnsResolver,
+        cloudAllowedProvider = { isCloudAllowed() },
+    )
 
     private val _bootstrapState = MutableStateFlow<SandboxBootstrapState>(SandboxBootstrapState.Idle)
     val bootstrapState: StateFlow<SandboxBootstrapState> = _bootstrapState.asStateFlow()
+
+    private suspend inline fun <T> executeCancellable(
+        request: Request,
+        crossinline block: (Response) -> T,
+    ): T {
+        val call = resolvedHttpClient.newCall(request)
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                call.cancel()
+            }
+        }
+        return try {
+            call.execute().use(block)
+        } catch (ioe: IOException) {
+            if (job?.isActive == false) {
+                throw CancellationException("Sandbox HTTP call cancelled.", ioe)
+            }
+            throw ioe
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
 
     suspend fun checkHealth(
         serverUrl: String,
@@ -99,7 +145,7 @@ class ByoSandboxClient(
                 .url("$validated/health")
                 .header("Authorization", "Bearer ${apiToken.trim()}")
                 .build()
-            httpClient.newCall(req).execute().use { res ->
+            executeCancellable(req) { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) throw IOException("Health check HTTP ${res.code}: ${raw.take(200)}")
                 val obj = json.parseToJsonElement(raw).jsonObject
@@ -109,7 +155,7 @@ class ByoSandboxClient(
                     cacheWarmed = obj["cacheWarmed"]?.jsonPrimitive?.booleanOrNull ?: false,
                 )
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     /**
@@ -156,6 +202,7 @@ class ByoSandboxClient(
 
         var stagedBundle: StagedBootstrapBundle? = null
         val previousSync = sandboxStore.config.value.syncMetadata
+        val syncStartedAtMs = System.currentTimeMillis()
 
         try {
             emitState(SandboxBootstrapState.Packaging)
@@ -194,38 +241,43 @@ class ByoSandboxClient(
                 .post(checkBody.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            var serverNeedsUpload = true
-            httpClient.newCall(checkReq).execute().use { res ->
+            var serverNeedsUpload = false
+            executeCancellable(checkReq) { res ->
                 val raw = res.body?.string().orEmpty()
-                if (res.code == 401 || res.code == 403 || res.code == 400 || res.code == 404) {
+                if (res.code == 400 || res.code == 401 || res.code == 403 || res.code == 404 || res.code == 405) {
                     throw IOException("Bootstrap check rejected (HTTP ${res.code}): ${raw.take(240)}")
                 }
                 if (!res.isSuccessful && res.code != 409) {
                     throw IOException("Bootstrap check failed (HTTP ${res.code}): ${raw.take(240)}")
                 }
-                if (res.isSuccessful && raw.isNotBlank()) {
-                    val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
-                    if (obj != null) {
-                        val policy = obj["signingPolicy"]?.jsonPrimitive?.content.orEmpty()
-                        if (policy.isNotBlank() && policy != RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue) {
-                            throw SecurityException(
-                                "Remote sandbox requested forbidden signingPolicy '$policy'; only EPHEMERAL_DEBUG_ONLY is allowed.",
-                            )
-                        }
-                        val status = obj["status"]?.jsonPrimitive?.content.orEmpty().lowercase()
-                        val alreadySynced = status == "up_to_date" || obj["synced"]?.jsonPrimitive?.booleanOrNull == true
-                        if (alreadySynced) {
-                            val verified = verifyBootstrapResponse(obj, bundle, skippedUpload = true)
-                            persistSyncIfMatching(base, verified)
-                            emitState(verified)
-                            return@withContext Result.success(verified)
-                        }
-                        if (status == "upload_required" || status == "missing" || status == "stale") {
-                            serverNeedsUpload = true
-                        }
-                    }
+                if (raw.isBlank()) {
+                    throw IOException("Bootstrap check returned empty response (HTTP ${res.code}).")
                 }
-            }
+                val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                    ?: throw IOException("Bootstrap check returned invalid JSON (HTTP ${res.code}).")
+                val policy = obj["signingPolicy"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (policy.isEmpty() || policy != RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue) {
+                    throw SecurityException(
+                        "Remote sandbox returned invalid signingPolicy '${policy.ifBlank { "missing" }}'; only EPHEMERAL_DEBUG_ONLY is allowed.",
+                    )
+                }
+                val status = obj["status"]?.jsonPrimitive?.content.orEmpty().lowercase()
+                val alreadySynced = res.isSuccessful && (
+                    status == "up_to_date" || obj["synced"]?.jsonPrimitive?.booleanOrNull == true
+                    )
+                if (alreadySynced) {
+                    val verified = verifyBootstrapResponse(obj, bundle, skippedUpload = true)
+                    persistSyncIfMatching(base, verified)
+                    emitState(verified)
+                    return@executeCancellable verified
+                }
+                if (res.code == 409 || status == "upload_required" || status == "missing" || status == "stale") {
+                    serverNeedsUpload = true
+                    null
+                } else {
+                    throw IOException("Bootstrap check returned unrecognized status '${status.ifBlank { "none" }}'.")
+                }
+            }?.let { return@withContext Result.success(it) }
 
             if (!serverNeedsUpload) {
                 throw IOException("Bootstrap check returned unexpected state.")
@@ -288,14 +340,14 @@ class ByoSandboxClient(
                     .build()
 
                 try {
-                    httpClient.newCall(uploadReq).execute().use { res ->
+                    val result = executeCancellable(uploadReq) { res ->
                         val raw = res.body?.string().orEmpty()
                         if (res.code == 422 || raw.contains("hash_mismatch", ignoreCase = true)) {
                             throw IllegalStateException(
                                 "Bundle SHA-256 mismatch reported by server (HTTP ${res.code}). Upload rolled back.",
                             )
                         }
-                        if (res.code == 400 || res.code == 401 || res.code == 403 || res.code == 404) {
+                        if (res.code == 400 || res.code == 401 || res.code == 403 || res.code == 404 || res.code == 405) {
                             throw IllegalStateException(
                                 "Bootstrap upload rejected (HTTP ${res.code}): ${raw.take(240)}",
                             )
@@ -312,11 +364,15 @@ class ByoSandboxClient(
                         val verified = verifyBootstrapResponse(obj, bundle, skippedUpload = false)
                         persistSyncIfMatching(base, verified)
                         emitState(verified)
-                        return@withContext Result.success(verified)
+                        verified
                     }
+                    return@withContext Result.success(result)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (ioe: IOException) {
+                    if (parentJob?.isActive == false) {
+                        throw CancellationException("Bootstrap upload cancelled.", ioe)
+                    }
                     lastError = ioe
                     if (attempt < maxAttempts) {
                         delay(150L * attempt)
@@ -326,7 +382,7 @@ class ByoSandboxClient(
 
             throw lastError ?: IOException("Bootstrap upload failed after $maxAttempts attempts.")
         } catch (ce: CancellationException) {
-            restoreSyncMetadata(previousSync)
+            restoreSyncMetadataIfUnchanged(previousSync, base, syncStartedAtMs)
             emitState(
                 SandboxBootstrapState.Failed(
                     message = "Toolchain sync cancelled. Rolled back cleanly; local compiler intact.",
@@ -336,7 +392,7 @@ class ByoSandboxClient(
             )
             throw ce
         } catch (t: Throwable) {
-            restoreSyncMetadata(previousSync)
+            restoreSyncMetadataIfUnchanged(previousSync, base, syncStartedAtMs)
             val msg = t.message ?: t.javaClass.simpleName
             emitState(
                 SandboxBootstrapState.Failed(
@@ -360,10 +416,10 @@ class ByoSandboxClient(
         bundle: StagedBootstrapBundle,
         skippedUpload: Boolean,
     ): SandboxBootstrapState.Synced {
-        val policy = obj["signingPolicy"]?.jsonPrimitive?.content.orEmpty()
-        if (policy.isNotBlank() && policy != RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue) {
+        val policy = obj["signingPolicy"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (policy != RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue) {
             throw SecurityException(
-                "Remote sandbox returned forbidden signingPolicy '$policy'; only EPHEMERAL_DEBUG_ONLY is permitted.",
+                "Remote sandbox returned forbidden signingPolicy '${policy.ifBlank { "missing" }}'; only EPHEMERAL_DEBUG_ONLY is permitted.",
             )
         }
         val remoteSha = obj["bundleSha256"]?.jsonPrimitive?.content?.trim()?.lowercase().orEmpty()
@@ -373,21 +429,27 @@ class ByoSandboxClient(
             )
         }
         val remoteCompiler = obj["compilerVersion"]?.jsonPrimitive?.content?.trim().orEmpty()
-        if (remoteCompiler.isNotEmpty() && remoteCompiler != bundle.compilerVersion) {
+        if (remoteCompiler.isEmpty() || remoteCompiler != bundle.compilerVersion) {
             throw IllegalStateException(
-                "Compiler version mismatch: expected ${bundle.compilerVersion}, server reported $remoteCompiler.",
+                "Compiler version mismatch: expected ${bundle.compilerVersion}, server reported '${remoteCompiler.ifBlank { "missing" }}'.",
             )
         }
         val remoteSigner = obj["signerVersion"]?.jsonPrimitive?.content?.trim().orEmpty()
-        if (remoteSigner.isNotEmpty() && remoteSigner != bundle.signerVersion) {
+        if (remoteSigner.isEmpty() || remoteSigner != bundle.signerVersion) {
             throw IllegalStateException(
-                "Signer version mismatch: expected ${bundle.signerVersion}, server reported $remoteSigner.",
+                "Signer version mismatch: expected ${bundle.signerVersion}, server reported '${remoteSigner.ifBlank { "missing" }}'.",
+            )
+        }
+        val remoteBundleVersion = obj["bundleVersion"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (remoteBundleVersion.isEmpty() || remoteBundleVersion != bundle.bundleVersion) {
+            throw IllegalStateException(
+                "Bundle version mismatch: expected ${bundle.bundleVersion}, server reported '${remoteBundleVersion.ifBlank { "missing" }}'.",
             )
         }
         return SandboxBootstrapState.Synced(
-            compilerVersion = remoteCompiler.ifEmpty { bundle.compilerVersion },
-            signerVersion = remoteSigner.ifEmpty { bundle.signerVersion },
-            bundleVersion = obj["bundleVersion"]?.jsonPrimitive?.content?.trim().orEmpty().ifEmpty { bundle.bundleVersion },
+            compilerVersion = remoteCompiler,
+            signerVersion = remoteSigner,
+            bundleVersion = remoteBundleVersion,
             bundleSha256 = bundle.bundleSha256,
             signingPolicy = RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue,
             skippedUpload = skippedUpload,
@@ -412,8 +474,14 @@ class ByoSandboxClient(
         }
     }
 
-    private fun restoreSyncMetadata(previous: SandboxSyncMetadata) {
-        if (sandboxStore.config.value.syncMetadata != previous) {
+    private fun restoreSyncMetadataIfUnchanged(
+        previous: SandboxSyncMetadata,
+        serverUrl: String,
+        startedAtMs: Long,
+    ) {
+        val cfg = sandboxStore.config.value
+        val sameServer = cfg.serverUrl.trim().trimEnd('/').equals(serverUrl.trim().trimEnd('/'), ignoreCase = true)
+        if (sameServer && cfg.syncMetadata != previous && cfg.syncMetadata.syncedAtEpochMs <= startedAtMs) {
             sandboxStore.saveSyncMetadata(previous)
         }
     }
@@ -463,13 +531,14 @@ class ByoSandboxClient(
                 .header("Authorization", "Bearer ${cfg.apiToken}")
                 .post(syncPayload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            httpClient.newCall(syncReq).execute().use { res ->
+            executeCancellable(syncReq) { res ->
                 if (!res.isSuccessful) {
                     val err = "Sync failed HTTP ${res.code}: ${res.body?.string().orEmpty().take(300)}"
                     emit(err, true)
-                    return@withContext OrchestratorCompileResult(false, res.code, logBuffer.toString())
+                    return@executeCancellable OrchestratorCompileResult(false, res.code, logBuffer.toString())
                 }
-            }
+                null
+            }?.let { return@withContext it }
 
             if (signingMode == SigningMode.RELEASE_USER_KEYSTORE) {
                 emit("Policy note: release signing keys remain strictly on-device; remote worker builds use EPHEMERAL_DEBUG_ONLY signing.", false)
@@ -483,15 +552,18 @@ class ByoSandboxClient(
                 .header("Authorization", "Bearer ${cfg.apiToken}")
                 .post(buildBody.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            val buildId = httpClient.newCall(buildReq).execute().use { res ->
+            val buildId = executeCancellable(buildReq) { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
                     val err = "Start build failed HTTP ${res.code}: ${raw.take(300)}"
                     emit(err, true)
-                    return@withContext OrchestratorCompileResult(false, res.code, logBuffer.toString())
+                    return@executeCancellable ""
                 }
                 json.parseToJsonElement(raw).jsonObject["buildId"]?.jsonPrimitive?.content
                     ?: throw IOException("Sandbox did not return buildId.")
+            }
+            if (buildId.isEmpty()) {
+                return@withContext OrchestratorCompileResult(false, 1, logBuffer.toString())
             }
 
             // Stream SSE events with automatic replay deduplication
@@ -513,16 +585,14 @@ class ByoSandboxClient(
                     }
                     .build()
                 try {
-                    httpClient.newCall(evReq).execute().use { res ->
+                    executeCancellable(evReq) { res ->
                         if (!res.isSuccessful) throw IOException("SSE HTTP ${res.code}")
                         val bodyStream = res.body?.byteStream() ?: throw IOException("Empty SSE stream")
                         BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
-                            var curId: String? = null
                             while (true) {
                                 val line = reader.readLine() ?: break
                                 if (line.startsWith("id:")) {
-                                    curId = line.removePrefix("id:").trim()
-                                    lastEventId = curId
+                                    lastEventId = line.removePrefix("id:").trim()
                                 } else if (line.startsWith("data:")) {
                                     val data = line.removePrefix("data:").trim()
                                     if (data.isEmpty()) continue
@@ -547,6 +617,8 @@ class ByoSandboxClient(
                         }
                     }
                     if (!completed) reconnects++
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (ioe: IOException) {
                     reconnects++
                     if (reconnects > 3) {
@@ -572,6 +644,8 @@ class ByoSandboxClient(
                 rawLog = logBuffer.toString(),
                 outputApkPath = targetApk.absolutePath,
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             emit("BYO sandbox error: ${t.message ?: t.javaClass.simpleName}", true)
             OrchestratorCompileResult(
@@ -583,7 +657,7 @@ class ByoSandboxClient(
         }
     }
 
-    private fun downloadArtifactResumable(url: String, apiToken: String, target: File) {
+    private suspend fun downloadArtifactResumable(url: String, apiToken: String, target: File) {
         val partFile = File(target.parentFile, "${target.name}.part")
         var lastError: IOException? = null
         for (attempt in 1..3) {
@@ -596,7 +670,7 @@ class ByoSandboxClient(
                 }
                 .build()
             try {
-                httpClient.newCall(req).execute().use { res ->
+                executeCancellable(req) { res ->
                     if (!res.isSuccessful && res.code != 206) {
                         throw IOException("Artifact download HTTP ${res.code}")
                     }
@@ -608,6 +682,8 @@ class ByoSandboxClient(
                 }
                 lastError = null
                 break
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (ioe: IOException) {
                 lastError = ioe
                 if (attempt == 3) throw ioe
@@ -624,14 +700,28 @@ class ByoSandboxClient(
     internal fun buildSyncPayload(treeDir: File): String = buildJsonObject {
         putJsonArray("files") {
             if (treeDir.exists()) {
+                val canonicalTree = treeDir.canonicalFile
                 treeDir.walkTopDown()
+                    .onEnter { dir ->
+                        if (dir == treeDir) return@onEnter true
+                        if (Files.isSymbolicLink(dir.toPath())) return@onEnter false
+                        val relDir = dir.relativeTo(treeDir).invariantSeparatorsPath
+                        !SandboxBundlePackager.isExcludedWorkspacePath(relDir)
+                    }
                     .filter { it.isFile }
                     .forEach { file ->
-                        val rel = file.relativeTo(treeDir).invariantSeparatorsPath
-                        if (SandboxBundlePackager.isForbiddenSigningPath(rel)) {
+                        if (Files.isSymbolicLink(file.toPath())) {
                             return@forEach
                         }
-                        val bytes = file.readBytes()
+                        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
+                        if (!canonicalFile.path.startsWith(canonicalTree.path + File.separator)) {
+                            return@forEach
+                        }
+                        val rel = file.relativeTo(treeDir).invariantSeparatorsPath
+                        if (SandboxBundlePackager.isExcludedWorkspacePath(rel)) {
+                            return@forEach
+                        }
+                        val bytes = canonicalFile.readBytes()
                         val sha = sha256Hex(bytes)
                         val isBinary = isBinaryFile(rel, bytes)
                         addJsonObject {
@@ -699,8 +789,28 @@ class ByoSandboxClient(
 
         fun defaultHttpClient(
             dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
+            cloudAllowedProvider: () -> Boolean = { true },
         ): OkHttpClient = OkHttpClient.Builder()
             .addInterceptor(LanCleartextGuardInterceptor(dnsResolver))
+            .dns(
+                object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        val addresses = dnsResolver(hostname)
+                        if (addresses.isEmpty()) {
+                            throw UnknownHostException("No addresses resolved for $hostname")
+                        }
+                        val allLan = addresses.all(LanHostValidator::isAllowedLanAddress)
+                        val scheme = SandboxRequestContext.scheme.get()
+                        if (scheme == "http" && !allLan) {
+                            throw UnknownHostException("Blocked cleartext DNS resolution to non-LAN address for $hostname")
+                        }
+                        if (!allLan && !cloudAllowedProvider()) {
+                            throw UnknownHostException("AIR_GAP_BLOCKED: DNS resolution to public address blocked for $hostname")
+                        }
+                        return addresses
+                    }
+                },
+            )
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(20L, TimeUnit.SECONDS)

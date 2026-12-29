@@ -24,7 +24,7 @@ object SandboxBundlePackager {
     const val MANIFEST_ENTRY_NAME = "bootstrap_manifest.json"
 
     private val FORBIDDEN_SIGNING_EXTENSIONS = setOf(
-        "jks", "keystore", "p12", "pfx", "pk8", "pem", "key", "bks",
+        "jks", "keystore", "p12", "pfx", "pk8", "pem", "key", "bks", "der", "p8", "crt", "cer", "gpg", "asc",
     )
 
     private val FORBIDDEN_SIGNING_NAME_TOKENS = listOf(
@@ -33,16 +33,41 @@ object SandboxBundlePackager {
         "upload_key",
         "release_sign",
         "release-sign",
+        "release_key",
+        "signing_key",
         "debug.p12",
         "my-upload-key",
     )
 
+    private val FORBIDDEN_WORKSPACE_SEGMENTS = setOf(
+        ".git", ".gradle", ".idea", "build", "compiler_keys",
+    )
+
+    private val FORBIDDEN_SECRET_FILES = setOf(
+        "local.properties", ".env", "credentials.json", "google-services.json",
+    )
+
     fun isForbiddenSigningPath(relPath: String): Boolean {
         val norm = relPath.replace('\\', '/').lowercase()
-        val fileName = norm.substringAfterLast('/')
+        val segments = norm.split('/').filter { it.isNotEmpty() }
+        if (segments.any { seg ->
+                FORBIDDEN_SIGNING_NAME_TOKENS.any { token -> seg.contains(token) }
+            }
+        ) {
+            return true
+        }
+        val fileName = segments.lastOrNull().orEmpty()
         val ext = fileName.substringAfterLast('.', "")
-        if (ext in FORBIDDEN_SIGNING_EXTENSIONS) return true
-        return FORBIDDEN_SIGNING_NAME_TOKENS.any { token -> fileName.contains(token) }
+        return ext in FORBIDDEN_SIGNING_EXTENSIONS
+    }
+
+    fun isExcludedWorkspacePath(relPath: String): Boolean {
+        if (isForbiddenSigningPath(relPath)) return true
+        val norm = relPath.replace('\\', '/').lowercase()
+        val segments = norm.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it in FORBIDDEN_WORKSPACE_SEGMENTS }) return true
+        val fileName = segments.lastOrNull().orEmpty()
+        return fileName in FORBIDDEN_SECRET_FILES || fileName.startsWith(".env.")
     }
 
     fun stageBundle(
@@ -52,6 +77,13 @@ object SandboxBundlePackager {
         maxIncludedArtifactBytes: Long = 160L * 1024L * 1024L,
     ): StagedBootstrapBundle {
         if (!stagingDir.exists()) stagingDir.mkdirs()
+        // Sweep orphaned temp bundles from prior killed/OOM processes
+        val staleCutoffMs = System.currentTimeMillis() - (5L * 60L * 1000L)
+        stagingDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith("bootstrap-") && f.name.endsWith(".zip.tmp") && f.lastModified() < staleCutoffMs) {
+                f.delete()
+            }
+        }
 
         val manifest = runCatching { toolchainManager?.loadManifest() }.getOrNull()
             ?: fallbackManifest()
@@ -123,41 +155,46 @@ object SandboxBundlePackager {
         val bundleFile = File(stagingDir, "bootstrap-${UUID.randomUUID().toString().take(8)}.zip.tmp")
         if (bundleFile.exists()) bundleFile.delete()
 
-        val buffer = ByteArray(32 * 1024)
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(bundleFile))).use { zos ->
-            val manifestEntry = ZipEntry(MANIFEST_ENTRY_NAME).apply { time = 0L }
-            zos.putNextEntry(manifestEntry)
-            zos.write(manifestJson.toByteArray(Charsets.UTF_8))
-            zos.closeEntry()
-
-            for ((entryPath, file) in localFilesToInclude) {
-                check(!isForbiddenSigningPath(entryPath)) {
-                    "Refusing to package signing material: $entryPath"
-                }
-                val entry = ZipEntry(entryPath).apply { time = 0L }
-                zos.putNextEntry(entry)
-                FileInputStream(file).use { input ->
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        zos.write(buffer, 0, read)
-                    }
-                }
+        return try {
+            val buffer = ByteArray(32 * 1024)
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(bundleFile))).use { zos ->
+                val manifestEntry = ZipEntry(MANIFEST_ENTRY_NAME).apply { time = 0L }
+                zos.putNextEntry(manifestEntry)
+                zos.write(manifestJson.toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
-            }
-        }
 
-        val sha256 = sha256FileHex(bundleFile)
-        return StagedBootstrapBundle(
-            bundleFile = bundleFile,
-            compilerVersion = compilerVersion,
-            signerVersion = cleanSignerVersion,
-            bundleVersion = bundleVersion,
-            bundleSha256 = sha256,
-            sizeBytes = bundleFile.length(),
-            signingPolicy = RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY,
-            includedArtifactCount = localFilesToInclude.size,
-        )
+                for ((entryPath, file) in localFilesToInclude) {
+                    check(!isForbiddenSigningPath(entryPath)) {
+                        "Refusing to package signing material: $entryPath"
+                    }
+                    val entry = ZipEntry(entryPath).apply { time = 0L }
+                    zos.putNextEntry(entry)
+                    FileInputStream(file).use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            zos.write(buffer, 0, read)
+                        }
+                    }
+                    zos.closeEntry()
+                }
+            }
+
+            val sha256 = sha256FileHex(bundleFile)
+            StagedBootstrapBundle(
+                bundleFile = bundleFile,
+                compilerVersion = compilerVersion,
+                signerVersion = cleanSignerVersion,
+                bundleVersion = bundleVersion,
+                bundleSha256 = sha256,
+                sizeBytes = bundleFile.length(),
+                signingPolicy = RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY,
+                includedArtifactCount = localFilesToInclude.size,
+            )
+        } catch (t: Throwable) {
+            if (bundleFile.exists()) bundleFile.delete()
+            throw t
+        }
     }
 
     fun sha256FileHex(file: File): String {

@@ -16,6 +16,7 @@ data class ThinkStreamState(
     val reasoningText: String = "",
     val visibleAnswer: String = "",
     val phase: ThinkStreamPhase = ThinkStreamPhase.NORMAL,
+    val thinkDepth: Int = 0,
     val pendingTagBuffer: String = "",
     val hasReasoning: Boolean = false,
     val isUnclosedAtEnd: Boolean = false,
@@ -40,7 +41,8 @@ object ThinkStreamReducer {
         val input = state.pendingTagBuffer + chunk
         val visibleBuf = StringBuilder(state.visibleAnswer)
         val reasoningBuf = StringBuilder(state.reasoningText)
-        var phase = state.phase
+        var depth = state.thinkDepth.coerceAtLeast(if (state.phase == ThinkStreamPhase.THINKING) 1 else 0)
+        var phase = if (depth > 0) ThinkStreamPhase.THINKING else ThinkStreamPhase.NORMAL
         var hasReasoning = state.hasReasoning
         var trimLeadingNewlines = state.trimNextVisibleLeadingNewlines
         var pending = ""
@@ -83,6 +85,7 @@ object ThinkStreamReducer {
                 ThinkStreamPhase.NORMAL -> {
                     when {
                         remaining.startsWith(OPEN_TAG, ignoreCase = true) -> {
+                            depth = 1
                             phase = ThinkStreamPhase.THINKING
                             hasReasoning = true
                             if (reasoningBuf.isNotEmpty()) {
@@ -109,12 +112,16 @@ object ThinkStreamReducer {
                 ThinkStreamPhase.THINKING -> {
                     when {
                         remaining.startsWith(CLOSE_TAG, ignoreCase = true) -> {
-                            phase = ThinkStreamPhase.NORMAL
-                            trimLeadingNewlines = visibleBuf.isEmpty()
+                            depth = (depth - 1).coerceAtLeast(0)
+                            if (depth == 0) {
+                                phase = ThinkStreamPhase.NORMAL
+                                trimLeadingNewlines = visibleBuf.isEmpty()
+                            }
                             pos += CLOSE_TAG.length
                         }
                         remaining.startsWith(OPEN_TAG, ignoreCase = true) -> {
-                            // Duplicate/nested open tag while already thinking; consume silently.
+                            // Nested open tag; increment depth so inner </think> does not leak tail reasoning.
+                            depth += 1
                             pos += OPEN_TAG.length
                         }
                         isStrictPrefixOfTag(remaining, CLOSE_TAG) ||
@@ -135,9 +142,43 @@ object ThinkStreamReducer {
             reasoningText = reasoningBuf.toString(),
             visibleAnswer = visibleBuf.toString(),
             phase = phase,
+            thinkDepth = depth,
             pendingTagBuffer = pending,
             hasReasoning = hasReasoning,
             trimNextVisibleLeadingNewlines = trimLeadingNewlines,
+        )
+    }
+
+    /**
+     * Appends trusted UI/governance text directly to visible output without scanning `<think>` tags,
+     * flushing any partial pending buffer safely first so untrusted tool output cannot flip phase.
+     */
+    fun appendRawVisible(state: ThinkStreamState, literal: String): ThinkStreamState {
+        val flushed = if (state.pendingTagBuffer.isNotEmpty()) {
+            val isFullTag = state.pendingTagBuffer.equals(OPEN_TAG, ignoreCase = true) ||
+                state.pendingTagBuffer.equals(CLOSE_TAG, ignoreCase = true)
+            if (isFullTag) {
+                state.copy(pendingTagBuffer = "")
+            } else if (state.phase == ThinkStreamPhase.THINKING) {
+                state.copy(
+                    reasoningText = state.reasoningText + state.pendingTagBuffer,
+                    pendingTagBuffer = "",
+                )
+            } else {
+                state.copy(
+                    visibleAnswer = state.visibleAnswer + state.pendingTagBuffer,
+                    pendingTagBuffer = "",
+                )
+            }
+        } else {
+            state
+        }
+        val cleanLiteral = stripRawThinkTags(literal)
+        return flushed.copy(
+            visibleAnswer = flushed.visibleAnswer + cleanLiteral,
+            phase = ThinkStreamPhase.NORMAL,
+            thinkDepth = 0,
+            trimNextVisibleLeadingNewlines = false,
         )
     }
 
@@ -164,11 +205,12 @@ object ThinkStreamReducer {
             }
         }
 
-        val unclosed = state.isUnclosedAtEnd || state.phase == ThinkStreamPhase.THINKING
+        val unclosed = state.isUnclosedAtEnd || state.phase == ThinkStreamPhase.THINKING || state.thinkDepth > 0
         return state.copy(
             reasoningText = reasoningBuf.toString(),
             visibleAnswer = visibleBuf.toString(),
             phase = ThinkStreamPhase.NORMAL,
+            thinkDepth = 0,
             pendingTagBuffer = "",
             hasReasoning = state.hasReasoning || reasoningBuf.isNotEmpty(),
             isUnclosedAtEnd = unclosed,

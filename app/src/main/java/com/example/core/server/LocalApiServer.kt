@@ -336,6 +336,7 @@ class LocalApiServer(
             history = request.history,
             toolsJsonSchema = toolsSchema,
             temperature = request.temperature ?: effectivePersona.temperature,
+            temperatureOverride = request.temperature,
             modelIdOverride = request.model.takeIf { it.isNotBlank() },
             maxTokens = request.maxTokens ?: 512,
         )

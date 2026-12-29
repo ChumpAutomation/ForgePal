@@ -104,22 +104,16 @@ class AppContainer(context: Context) {
         cloudEngine = cloudEngine,
         credentialStore = credentialStore,
         auditLogRepository = auditLogRepository,
-        localModelResolver = { persona ->
+        localModelResolver = { _ ->
             val models = modelCatalogRepository.models.first()
             val dir = modelStorageManager.modelsDirectory
             fun fileFor(model: com.example.data.local.entity.ModelEntity): java.io.File? =
                 java.io.File(dir, com.example.data.worker.ModelDownloadWorker.sanitizeFileName(model.fileName))
                     .takeIf { it.exists() && it.isFile && it.length() > 0L }
 
-            val preferredId = persona.modelId ?: lastUsedLocalModelId
-            if (!preferredId.isNullOrBlank()) {
-                models.firstOrNull { it.id == preferredId }?.let(::fileFor)
-            } else {
-                lastUsedLocalModelId?.let { id -> models.firstOrNull { it.id == id }?.let(::fileFor) }
-                    ?: models.firstOrNull { it.status == com.example.data.local.entity.ModelStatus.READY }
-                        ?.let(::fileFor)
-                    ?: models.firstNotNullOfOrNull(::fileFor)
-            }
+            lastUsedLocalModelId?.let { id -> models.firstOrNull { it.id == id }?.let(::fileFor) }
+                ?: models.firstOrNull { it.status == com.example.data.local.entity.ModelStatus.READY }?.let(::fileFor)
+                ?: models.firstNotNullOfOrNull(::fileFor)
         },
     )
     @Volatile

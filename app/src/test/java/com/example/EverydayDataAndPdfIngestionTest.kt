@@ -179,7 +179,7 @@ class EverydayDataAndPdfIngestionTest {
     }
 
     @Test
-    fun personaCatalog_seeds13PresetsWith18PlusGatingCloneAndCardPortability() = runTest {
+    fun personaCatalog_seeds23DecoupledPresetsWith18PlusGatingCloneAndCardPortability() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = Room.inMemoryDatabaseBuilder(context, ForgePalDatabase::class.java)
             .addCallback(ForgePalDatabase.FTS5_CALLBACK)
@@ -188,19 +188,22 @@ class EverydayDataAndPdfIngestionTest {
         try {
             val repo = PersonaCatalogRepository(context, db.personaDao())
             val catalog = repo.loadCatalogFromAssets()
-            assertEquals("Expected 13 seeded personas in catalog", 13, catalog.size)
+            assertEquals("Expected 23 seeded personas in catalog", 23, catalog.size)
+            assertTrue("All catalog personas must be decoupled from models", catalog.all { it.modelId == null })
 
             val everyday = catalog.filter { it.category == "Everyday Helpers" }
+            val nonSpicy = catalog.filter { !it.isSpicy18Plus }
             val spicy = catalog.filter { it.isSpicy18Plus }
-            assertEquals(5, everyday.size)
-            assertEquals(8, spicy.size)
+            assertEquals(8, everyday.size)
+            assertEquals(12, nonSpicy.size)
+            assertEquals(11, spicy.size)
             assertTrue(everyday.none { it.isSpicy18Plus })
             assertTrue(catalog.all { it.systemPrompt.contains("self-harm", ignoreCase = true) })
 
             repo.ensureCatalogSeeded()
             // Idempotent re-seed
             repo.ensureCatalogSeeded()
-            assertEquals(13, db.personaDao().countPersonas())
+            assertEquals(23, db.personaDao().countPersonas())
 
             val roast = spicy.first { it.name.contains("Roast Coach") }
             val cloned = repo.clonePersona(roast, "My Custom Roast")

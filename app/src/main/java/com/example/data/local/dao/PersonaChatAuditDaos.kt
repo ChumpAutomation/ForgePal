@@ -29,6 +29,9 @@ interface PersonaDao {
 
     @Query("DELETE FROM personas WHERE id = :id")
     suspend fun deletePersonaById(id: String)
+
+    @Query("UPDATE personas SET modelId = NULL WHERE modelId IS NOT NULL")
+    suspend fun clearAllModelBindings()
 }
 
 @Dao

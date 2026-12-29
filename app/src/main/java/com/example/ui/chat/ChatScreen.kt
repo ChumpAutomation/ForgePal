@@ -110,6 +110,7 @@ data class ChatUiState(
     val cloudEscalate: Boolean = false,
     val toolsEnabled: Boolean = false,
     val activePersonaId: String? = null,
+    val activeLocalModelId: String? = null,
     val lastTokensPerSecond: Float = 0f,
     val lastPromptTokens: Int = 0,
     val lastGeneratedTokens: Int = 0,
@@ -163,8 +164,8 @@ fun ChatScreen(
     val activePersona = remember(personas, chatState.activePersonaId) {
         personas.firstOrNull { it.id == chatState.activePersonaId } ?: personas.firstOrNull()
     }
-    val activeModel = remember(models, activePersona) {
-        activePersona?.modelId?.let { id -> models.firstOrNull { it.id == id } }
+    val activeModel = remember(models, chatState.activeLocalModelId) {
+        chatState.activeLocalModelId?.let { id -> models.firstOrNull { it.id == id } }
             ?: models.firstOrNull { it.status == ModelStatus.READY }
             ?: models.firstOrNull()
     }

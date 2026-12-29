@@ -33,6 +33,7 @@ class PersonaCatalogRepository(
         if (presets.isNotEmpty()) {
             personaDao.insertAllIgnore(presets)
         }
+        personaDao.clearAllModelBindings()
     }
 
     suspend fun clonePersona(source: PersonaEntity, newName: String = "${source.name} (Copy)"): PersonaEntity {
@@ -172,7 +173,7 @@ class PersonaCatalogRepository(
                     name = name,
                     systemPrompt = enforcePlaySafetyGuardrails(obj.optString("systemPrompt")),
                     preferredProvider = provider,
-                    modelId = obj.optString("modelId").trim().ifEmpty { null },
+                    modelId = null,
                     temperature = obj.optDouble("temperature", 0.6).toFloat().coerceIn(0f, 1.5f),
                     contextLength = obj.optInt("contextLength", 4096).coerceIn(512, 32768),
                     governanceMode = governance,

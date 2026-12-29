@@ -758,6 +758,11 @@ private fun ForgePalRoot(
                                 onOpenPersonaKnowledge = { persona -> knowledgePersona = persona },
                                 onUpdatePersonaTone = viewModel::updatePersonaTone,
                                 onTogglePersonaTool = viewModel::togglePersonaBoundTool,
+                                activePersonaId = chatState.activePersonaId,
+                                onUsePersona = { persona ->
+                                    viewModel.selectChatPersona(persona)
+                                    navigateTopLevel(ForgePalTopLevelTab.CHAT)
+                                },
                             )
                         }
 
@@ -1091,7 +1096,19 @@ private fun ForgePalRoot(
                 showAddPersonaDialog = false
                 editingPersona = null
             },
-            onSave = viewModel::savePersona,
+            onSave = { id, name, prompt, provider, modelId, temp, ctx, gov, airGap ->
+                viewModel.savePersona(
+                    existingId = id,
+                    name = name,
+                    systemPrompt = prompt,
+                    provider = provider,
+                    modelId = modelId,
+                    temperature = temp,
+                    contextLength = ctx,
+                    governanceMode = gov,
+                    isAirGapped = airGap,
+                )
+            },
         )
     }
 

@@ -22,6 +22,7 @@ class PersonaRepository(
 
     suspend fun ensureDefaultPersonasSeeded() {
         personaDao.insertAllIgnore(DEFAULT_PERSONAS)
+        personaDao.clearAllModelBindings()
     }
 
     suspend fun upsertPersona(persona: PersonaEntity) {
@@ -39,7 +40,7 @@ class PersonaRepository(
                 name = "Forge Core",
                 systemPrompt = "You are ForgePal, a concise offline-first assistant. Prioritize factual accuracy, local privacy, and explicit uncertainty.",
                 preferredProvider = InferenceProvider.LOCAL,
-                modelId = "smollm3-3b-q4km",
+                modelId = null,
                 temperature = 0.6f,
                 governanceMode = GovernanceMode.OFF,
             ),
@@ -48,7 +49,7 @@ class PersonaRepository(
                 name = "Strict Tool Guard",
                 systemPrompt = "Operate with deterministic tool arguments. Request explicit user approval before any side-effecting action.",
                 preferredProvider = InferenceProvider.LOCAL,
-                modelId = "phi4-mini-3.8b-q4km",
+                modelId = null,
                 temperature = 0.2f,
                 governanceMode = GovernanceMode.STRICT,
                 isAirGapped = true,
@@ -58,7 +59,7 @@ class PersonaRepository(
                 name = "Code Architect",
                 systemPrompt = "Provide minimal, production-grade Kotlin and architecture solutions without fluff.",
                 preferredProvider = InferenceProvider.LOCAL,
-                modelId = "qwen35-4b-q4km",
+                modelId = null,
                 temperature = 0.3f,
                 governanceMode = GovernanceMode.CUSTOM,
             ),

@@ -1,6 +1,7 @@
 package com.example.ui.everyday
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -11,13 +12,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -34,10 +39,13 @@ import androidx.compose.ui.unit.dp
 import com.example.core.tools.ToolBindingRegistry
 import com.example.data.local.entity.PersonaEntity
 import com.example.data.repository.PersonaCatalogRepository
+import kotlin.math.roundToInt
 
 val PERSONA_CATALOG_CATEGORIES = listOf(
     "All",
     "Everyday Helpers",
+    "Work & Tech",
+    "Creative & Wellness",
     "Unhinged & Comedy",
     "Roleplay & Chaos",
 )
@@ -62,7 +70,6 @@ fun filterPersonasForCatalog(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PersonaCatalogControlsBar(
     searchQuery: String,
@@ -80,22 +87,35 @@ fun PersonaCatalogControlsBar(
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search helpers & comedy personas...") },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                placeholder = { Text("Search personas...", style = MaterialTheme.typography.bodySmall) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onSearchQueryChange("") }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                } else {
+                    null
+                },
                 singleLine = true,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("persona_catalog_search"),
             )
-            FlowRow(
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 PERSONA_CATALOG_CATEGORIES.forEach { cat ->
                     FilterChip(
@@ -111,18 +131,12 @@ fun PersonaCatalogControlsBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Spicy / Roast Humor (18+)",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Show edgy comedy & roast personas (Play-safe boundaries enforced).",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = "Spicy / Roast Humor (18+)",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Switch(
                     checked = showSpicy18Plus,
                     onCheckedChange = onToggleSpicy18Plus,
@@ -143,16 +157,20 @@ fun PersonaCatalogInlineExtras(
     onToggleBoundTool: (PersonaEntity, String, Boolean) -> Unit,
 ) {
     val boundSet = PersonaCatalogRepository.parseBoundToolIds(persona.boundToolsJson)
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val sarcasmPct = (persona.toneSarcasm.coerceIn(0f, 1f) * 100f).roundToInt()
+    val lengthPct = (persona.toneVerbosity.coerceIn(0f, 1f) * 100f).roundToInt()
+    val chaosPct = (persona.toneChaos.coerceIn(0f, 1f) * 100f).roundToInt()
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             OutlinedButton(
                 onClick = { onOpenKnowledge(persona) },
                 modifier = Modifier.testTag("persona_guides_button_${persona.id}"),
             ) {
-                Icon(Icons.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Guides & Lookups", style = MaterialTheme.typography.labelSmall)
             }
@@ -165,42 +183,90 @@ fun PersonaCatalogInlineExtras(
                 Text("Clone", style = MaterialTheme.typography.labelSmall)
             }
         }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            ToolBindingRegistry.BUILT_IN_TOOLS.take(5).forEach { tool ->
-                val enabled = tool.toolId in boundSet
-                FilterChip(
-                    selected = enabled,
-                    onClick = { onToggleBoundTool(persona, tool.toolId, !enabled) },
-                    label = { Text(tool.displayName, style = MaterialTheme.typography.labelSmall) },
-                )
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "Quick Tools",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ToolBindingRegistry.BUILT_IN_TOOLS.take(5).forEach { tool ->
+                    val enabled = tool.toolId in boundSet
+                    FilterChip(
+                        selected = enabled,
+                        onClick = { onToggleBoundTool(persona, tool.toolId, !enabled) },
+                        label = { Text(tool.displayName, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
             }
         }
-        Text(
-            text = "Tone: Sarcasm ${(persona.toneSarcasm * 100).toInt()}% · Length ${(persona.toneVerbosity * 100).toInt()}% · Chaos ${(persona.toneChaos * 100).toInt()}%",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Slider(
-                value = persona.toneSarcasm,
+
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "Default Tone",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ToneSliderRow(
+                label = "Sarcasm",
+                percent = sarcasmPct,
+                value = persona.toneSarcasm.coerceIn(0f, 1f),
                 onValueChange = { onUpdateTone(persona, it, persona.toneVerbosity, persona.toneChaos) },
-                modifier = Modifier.weight(1f),
             )
-            Slider(
-                value = persona.toneVerbosity,
+            ToneSliderRow(
+                label = "Length",
+                percent = lengthPct,
+                value = persona.toneVerbosity.coerceIn(0f, 1f),
                 onValueChange = { onUpdateTone(persona, persona.toneSarcasm, it, persona.toneChaos) },
-                modifier = Modifier.weight(1f),
             )
-            Slider(
-                value = persona.toneChaos,
+            ToneSliderRow(
+                label = "Chaos",
+                percent = chaosPct,
+                value = persona.toneChaos.coerceIn(0f, 1f),
                 onValueChange = { onUpdateTone(persona, persona.toneSarcasm, persona.toneVerbosity, it) },
-                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToneSliderRow(
+    label: String,
+    percent: Int,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.widthIn(min = 56.dp),
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.weight(1f),
+        )
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Text(
+                text = "$percent%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
     }

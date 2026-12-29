@@ -207,7 +207,10 @@ class ForgePalViewModel(
 
     private val activeSessionIdFlow = MutableStateFlow(ChatUiState.DEFAULT_SESSION_ID)
     private val chatTransientFlow = MutableStateFlow(
-        ChatUiState(activePersonaId = initialActivePersonaId),
+        ChatUiState(
+            activePersonaId = initialActivePersonaId,
+            activeLocalModelId = initialLastUsedLocalModelId,
+        ),
     )
     private var lastUsedLocalModelId: String? = initialLastUsedLocalModelId
     private var chatStreamJob: Job? = null
@@ -847,27 +850,43 @@ class ForgePalViewModel(
         name: String,
         systemPrompt: String,
         provider: InferenceProvider,
-        modelId: String?,
+        modelId: String? = null,
         temperature: Float,
         contextLength: Int = 4096,
         governanceMode: GovernanceMode,
         isAirGapped: Boolean,
+        category: String? = null,
     ) {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return
         viewModelScope.launch {
-            val persona = PersonaEntity(
+            val existing = existingId?.let { id ->
+                uiState.value.personas.firstOrNull { it.id == id }
+                    ?.let { personaToneDebouncer.effectivePersona(it) }
+            }
+            val effectiveProvider = if (isAirGapped) InferenceProvider.LOCAL else provider
+            val persona = (existing ?: PersonaEntity(
                 id = existingId ?: "persona-${UUID.randomUUID().toString().take(8)}",
+                name = cleanName,
+                systemPrompt = "",
+            )).copy(
                 name = cleanName,
                 systemPrompt = systemPrompt.trim().ifEmpty {
                     "You are a concise, privacy-first local AI assistant."
                 },
-                preferredProvider = if (isAirGapped) InferenceProvider.LOCAL else provider,
-                modelId = modelId,
+                preferredProvider = effectiveProvider,
+                modelId = null,
                 temperature = temperature.coerceIn(0f, 1.5f),
                 contextLength = contextLength.coerceIn(512, 32768),
                 governanceMode = governanceMode,
                 isAirGapped = isAirGapped,
+                category = category?.trim()?.ifEmpty { null } ?: existing?.category ?: "Everyday Helpers",
+                allowOutsideFetch = if (isAirGapped) false else (existing?.allowOutsideFetch ?: false),
+                outsideFetchMode = if (isAirGapped) {
+                    com.example.data.local.entity.OutsideFetchMode.OFF
+                } else {
+                    existing?.outsideFetchMode ?: com.example.data.local.entity.OutsideFetchMode.OFF
+                },
             )
             personaRepository.upsertPersona(persona)
             auditLogRepository.appendEntry(
@@ -1104,16 +1123,23 @@ class ForgePalViewModel(
     fun selectChatLocalModel(model: ModelEntity) {
         val persona = personaToneDebouncer.effectivePersona(resolveActivePersona())
         lastUsedLocalModelId = model.id
-        onActivePersonaChanged?.invoke(persona.id)
         onLastUsedModelChanged?.invoke(InferenceProvider.LOCAL, model.id, null)
-        viewModelScope.launch {
-            personaRepository.upsertPersona(
-                persona.copy(
-                    preferredProvider = InferenceProvider.LOCAL,
-                    modelId = model.id,
-                ),
+        chatTransientFlow.update {
+            it.copy(
+                activeLocalModelId = model.id,
+                cloudEscalate = false,
+                lastError = null,
             )
-            chatTransientFlow.update { it.copy(activePersonaId = persona.id, cloudEscalate = false, lastError = null) }
+        }
+        viewModelScope.launch {
+            if (persona.preferredProvider != InferenceProvider.LOCAL || persona.modelId != null) {
+                personaRepository.upsertPersona(
+                    persona.copy(
+                        preferredProvider = InferenceProvider.LOCAL,
+                        modelId = null,
+                    ),
+                )
+            }
             _messages.emit("Switched to local model ${model.name}.")
         }
     }
@@ -1129,7 +1155,7 @@ class ForgePalViewModel(
         onLastUsedModelChanged?.invoke(InferenceProvider.CLOUD, null, profile.id)
         viewModelScope.launch {
             personaRepository.upsertPersona(
-                persona.copy(preferredProvider = InferenceProvider.CLOUD),
+                persona.copy(preferredProvider = InferenceProvider.CLOUD, modelId = null),
             )
             chatTransientFlow.update { it.copy(activePersonaId = persona.id, lastError = null) }
             _messages.emit("Switched to cloud ${profile.providerName}.")
@@ -1187,7 +1213,7 @@ class ForgePalViewModel(
         personaToneDebouncer.flushNow(persona.id)
         val cloudEscalate = chatTransientFlow.value.cloudEscalate && !persona.isAirGapped
         val targetProvider = if (cloudEscalate) InferenceProvider.CLOUD else persona.preferredProvider
-        val effectiveLocalModelId = persona.modelId ?: lastUsedLocalModelId
+        val effectiveLocalModelId = chatTransientFlow.value.activeLocalModelId ?: lastUsedLocalModelId
         onActivePersonaChanged?.invoke(persona.id)
         if (targetProvider == InferenceProvider.LOCAL) {
             if (!effectiveLocalModelId.isNullOrBlank()) {
@@ -1714,7 +1740,8 @@ class ForgePalViewModel(
 
     fun buildLiveDiagnosticReport(): String {
         val persona = resolveActivePersona()
-        val personaSummary = "${persona.name} (provider=${persona.preferredProvider.name}, modelId=${persona.modelId ?: "auto"}, ctx=${persona.contextLength}, gov=${persona.governanceMode.name}, airGapped=${persona.isAirGapped})"
+        val activeModelId = chatTransientFlow.value.activeLocalModelId ?: lastUsedLocalModelId ?: "auto"
+        val personaSummary = "${persona.name} (provider=${persona.preferredProvider.name}, activeModelId=$activeModelId, ctx=${persona.contextLength}, gov=${persona.governanceMode.name}, airGapped=${persona.isAirGapped})"
         val models = uiState.value.allModels.map { m ->
             val file = java.io.File(
                 storageManager.modelsDirectory,

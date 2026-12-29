@@ -104,6 +104,8 @@ data class ChatUiState(
     val sessionId: String = DEFAULT_SESSION_ID,
     val messages: List<ChatMessageEntity> = emptyList(),
     val streamingBuffer: String = "",
+    val streamingReasoning: String = "",
+    val isThinkingActive: Boolean = false,
     val isStreaming: Boolean = false,
     val cloudEscalate: Boolean = false,
     val toolsEnabled: Boolean = false,
@@ -188,7 +190,8 @@ fun ChatScreen(
 
     val hasMessagesOrStream = chatState.messages.isNotEmpty() ||
         chatState.isStreaming ||
-        chatState.streamingBuffer.isNotEmpty()
+        chatState.streamingBuffer.isNotEmpty() ||
+        chatState.streamingReasoning.isNotEmpty()
 
     val isAtBottom by remember {
         derivedStateOf {
@@ -239,12 +242,20 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(chatState.messages.size, chatState.streamingBuffer.length, isImeVisible, autoFollow) {
+    LaunchedEffect(
+        chatState.messages.size,
+        chatState.streamingBuffer.length,
+        chatState.streamingReasoning.length,
+        isImeVisible,
+        autoFollow,
+    ) {
         if (!hasMessagesOrStream || !autoFollow || listState.isScrollInProgress) {
             return@LaunchedEffect
         }
-        val lastAnchorIndex = chatState.messages.size +
-            if (chatState.isStreaming || chatState.streamingBuffer.isNotEmpty()) 1 else 0
+        val hasStreamingItem = chatState.isStreaming ||
+            chatState.streamingBuffer.isNotEmpty() ||
+            chatState.streamingReasoning.isNotEmpty()
+        val lastAnchorIndex = chatState.messages.size + if (hasStreamingItem) 1 else 0
         isProgrammaticScroll = true
         try {
             if (chatState.isStreaming) {
@@ -321,10 +332,15 @@ fun ChatScreen(
                             onNotify = onNotify,
                         )
                     }
-                    if (chatState.isStreaming || chatState.streamingBuffer.isNotEmpty()) {
+                    val showStreamingBubble = chatState.isStreaming ||
+                        chatState.streamingBuffer.isNotEmpty() ||
+                        chatState.streamingReasoning.isNotEmpty()
+                    if (showStreamingBubble) {
                         item(key = "streaming_bubble") {
                             StreamingAssistantBubble(
                                 content = chatState.streamingBuffer,
+                                reasoning = chatState.streamingReasoning,
+                                isThinkingActive = chatState.isThinkingActive,
                                 isStreaming = chatState.isStreaming,
                                 tokensPerSec = chatState.lastTokensPerSecond,
                             )
@@ -346,8 +362,10 @@ fun ChatScreen(
                     SmallFloatingActionButton(
                         onClick = {
                             autoFollow = true
-                            val lastAnchorIndex = chatState.messages.size +
-                                if (chatState.isStreaming || chatState.streamingBuffer.isNotEmpty()) 1 else 0
+                            val hasStreamingItem = chatState.isStreaming ||
+                                chatState.streamingBuffer.isNotEmpty() ||
+                                chatState.streamingReasoning.isNotEmpty()
+                            val lastAnchorIndex = chatState.messages.size + if (hasStreamingItem) 1 else 0
                             coroutineScope.launch {
                                 isProgrammaticScroll = true
                                 try {
@@ -948,7 +966,47 @@ private fun ChatMessageBubble(
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
                 } else {
-                    StreamingMarkdownText(markdown = message.content)
+                    val decodedMeta = remember(message.toolCallJson) {
+                        AssistantMessageMetadata.decodeReasoning(message.toolCallJson)
+                    }
+                    val fallbackParsed = remember(message.content, decodedMeta) {
+                        if (decodedMeta == null &&
+                            (message.content.contains("<think", ignoreCase = true) ||
+                                message.content.contains("</think", ignoreCase = true))
+                        ) {
+                            ThinkStreamReducer.parseComplete(message.content)
+                        } else {
+                            null
+                        }
+                    }
+                    val reasoningText = decodedMeta?.reasoning
+                        ?: fallbackParsed?.reasoningText.orEmpty().trim()
+                    val isUnclosed = decodedMeta?.isUnclosed ?: (fallbackParsed?.isUnclosedAtEnd == true)
+                    val cleanVisible = remember(message.content, fallbackParsed) {
+                        ThinkStreamReducer.stripRawThinkTags(
+                            fallbackParsed?.visibleAnswer ?: message.content,
+                        ).trim()
+                    }
+                    if (reasoningText.isNotEmpty()) {
+                        ThinkingDrawer(
+                            reasoningText = reasoningText,
+                            isStreaming = false,
+                            isThinkingActive = false,
+                            isUnclosed = isUnclosed,
+                            drawerKey = "msg_${message.id}",
+                        )
+                    }
+                    if (cleanVisible.isNotEmpty()) {
+                        Box(modifier = Modifier.testTag("message_answer_body_${message.id}")) {
+                            StreamingMarkdownText(markdown = cleanVisible)
+                        }
+                    } else if (reasoningText.isNotEmpty()) {
+                        Text(
+                            text = "Reasoning ended before final answer — tap Thoughts to view.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -997,7 +1055,7 @@ private fun ChatMessageBubble(
                         IconButton(
                             onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Message", message.content))
+                                cm.setPrimaryClip(ClipData.newPlainText("Message", cleanVisible.ifBlank { reasoningText }))
                                 onNotify("Copied message to clipboard.")
                             },
                             modifier = Modifier.testTag("copy_message_button"),
@@ -1019,9 +1077,29 @@ private fun ChatMessageBubble(
 @Composable
 private fun StreamingAssistantBubble(
     content: String,
+    reasoning: String = "",
+    isThinkingActive: Boolean = false,
     isStreaming: Boolean,
     tokensPerSec: Float,
+    drawerKey: String = "streaming",
 ) {
+    val defensiveParsed = remember(content, reasoning, isStreaming) {
+        if (reasoning.isEmpty() &&
+            (content.contains("<think", ignoreCase = true) || content.contains("</think", ignoreCase = true))
+        ) {
+            val reduced = ThinkStreamReducer.reduce(ThinkStreamReducer.initialState(), content)
+            if (isStreaming) reduced else ThinkStreamReducer.finalize(reduced)
+        } else {
+            null
+        }
+    }
+    val effectiveReasoning = reasoning.ifEmpty { defensiveParsed?.reasoningText.orEmpty() }
+    val effectiveThinkingActive = isThinkingActive ||
+        (defensiveParsed?.phase == ThinkStreamPhase.THINKING && isStreaming)
+    val effectiveVisible = ThinkStreamReducer.stripRawThinkTags(
+        defensiveParsed?.visibleAnswer ?: content,
+    )
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.Start,
@@ -1036,10 +1114,28 @@ private fun StreamingAssistantBubble(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                StreamingMarkdownText(
-                    markdown = content.ifEmpty { "Thinking…" },
-                    isStreaming = isStreaming,
-                )
+                if (effectiveReasoning.isNotEmpty() || effectiveThinkingActive) {
+                    ThinkingDrawer(
+                        reasoningText = effectiveReasoning,
+                        isStreaming = isStreaming,
+                        isThinkingActive = effectiveThinkingActive,
+                        isUnclosed = defensiveParsed?.isUnclosedAtEnd == true,
+                        drawerKey = drawerKey,
+                    )
+                }
+                if (effectiveVisible.isNotEmpty()) {
+                    Box(modifier = Modifier.testTag("streaming_answer_body")) {
+                        StreamingMarkdownText(
+                            markdown = effectiveVisible,
+                            isStreaming = isStreaming,
+                        )
+                    }
+                } else if (effectiveReasoning.isEmpty() && !effectiveThinkingActive) {
+                    StreamingMarkdownText(
+                        markdown = "Thinking…",
+                        isStreaming = isStreaming,
+                    )
+                }
                 if (tokensPerSec > 0f) {
                     Text(
                         text = "${String.format(Locale.US, "%.1f", tokensPerSec)} tok/s",

@@ -1140,6 +1140,8 @@ class ForgePalViewModel(
             chatTransientFlow.update {
                 it.copy(
                     streamingBuffer = "",
+                    streamingReasoning = "",
+                    isThinkingActive = false,
                     isStreaming = false,
                     lastError = null,
                     lastFailedPrompt = null,
@@ -1185,10 +1187,15 @@ class ForgePalViewModel(
                     MessageRole.TOOL -> "user"
                     MessageRole.USER -> "user"
                 }
-                val content = if (!toolsEnabled && role == "assistant") {
+                val rawContent = if (!toolsEnabled && role == "assistant") {
                     stripPoisonedToolContent(msg.content)
                 } else {
                     msg.content
+                }
+                val content = if (role == "assistant") {
+                    com.example.ui.chat.ThinkStreamReducer.parseComplete(rawContent).visibleAnswer
+                } else {
+                    rawContent
                 }.trim()
                 if (content.isEmpty()) null else ChatTurn(role = role, content = content)
             }
@@ -1230,6 +1237,8 @@ class ForgePalViewModel(
                 it.copy(
                     isStreaming = true,
                     streamingBuffer = "",
+                    streamingReasoning = "",
+                    isThinkingActive = false,
                     lastError = null,
                     lastFailedPrompt = null,
                     lastCitations = emptyList(),
@@ -1291,6 +1300,7 @@ class ForgePalViewModel(
             ).filter { it.isNotBlank() }.joinToString("\n\n")
 
             val buffer = StringBuilder()
+            var thinkState = com.example.ui.chat.ThinkStreamReducer.initialState()
             val startMs = System.currentTimeMillis()
             var promptTokens = 0
             var genTokens = 0
@@ -1299,6 +1309,23 @@ class ForgePalViewModel(
             var errorMessage: String? = null
             val turnId = "chat-${System.currentTimeMillis()}"
             val toolResults = mutableListOf<Pair<String, String>>()
+
+            fun publishStreamState(tps: Float? = null) {
+                val visible = com.example.ui.chat.ThinkStreamReducer.stripRawThinkTags(
+                    stripStopTokens(thinkState.visibleAnswer),
+                )
+                val reasoning = com.example.ui.chat.ThinkStreamReducer.stripRawThinkTags(
+                    stripStopTokens(thinkState.reasoningText),
+                )
+                chatTransientFlow.update {
+                    it.copy(
+                        streamingBuffer = visible,
+                        streamingReasoning = reasoning,
+                        isThinkingActive = thinkState.phase == com.example.ui.chat.ThinkStreamPhase.THINKING,
+                        lastTokensPerSecond = tps ?: it.lastTokensPerSecond,
+                    )
+                }
+            }
 
             try {
                 providerRouter.routeGenerate(
@@ -1317,14 +1344,10 @@ class ForgePalViewModel(
                     when (event) {
                         is AgentEvent.TokenChunk -> {
                             buffer.append(event.text)
+                            thinkState = com.example.ui.chat.ThinkStreamReducer.reduce(thinkState, event.text)
                             val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(100L)) / 1000f
                             val estTok = (buffer.length / 4f).coerceAtLeast(1f)
-                            chatTransientFlow.update {
-                                it.copy(
-                                    streamingBuffer = stripStopTokens(buffer.toString()),
-                                    lastTokensPerSecond = estTok / elapsedSec,
-                                )
-                            }
+                            publishStreamState(tps = estTok / elapsedSec)
                         }
 
                         is AgentEvent.ToolCallProposal -> {
@@ -1355,8 +1378,12 @@ class ForgePalViewModel(
                                 }
                             }
                             toolResults += event.toolName to resultText
+                            if (thinkState.phase == com.example.ui.chat.ThinkStreamPhase.THINKING) {
+                                thinkState = com.example.ui.chat.ThinkStreamReducer.finalize(thinkState)
+                            }
                             buffer.append(note)
-                            chatTransientFlow.update { it.copy(streamingBuffer = buffer.toString()) }
+                            thinkState = com.example.ui.chat.ThinkStreamReducer.reduce(thinkState, note)
+                            publishStreamState()
                         }
 
                         is AgentEvent.UsageMetrics -> {
@@ -1391,7 +1418,7 @@ class ForgePalViewModel(
                     }
                     val followUpHistory = historyTurns + listOf(
                         ChatTurn(role = "user", content = clean),
-                        ChatTurn(role = "assistant", content = buffer.toString().trim()),
+                        ChatTurn(role = "assistant", content = thinkState.visibleAnswer.trim()),
                     )
                     providerRouter.routeGenerate(
                         sessionId = sessionId,
@@ -1408,7 +1435,8 @@ class ForgePalViewModel(
                         when (followEvent) {
                             is AgentEvent.TokenChunk -> {
                                 buffer.append(followEvent.text)
-                                chatTransientFlow.update { it.copy(streamingBuffer = stripStopTokens(buffer.toString())) }
+                                thinkState = com.example.ui.chat.ThinkStreamReducer.reduce(thinkState, followEvent.text)
+                                publishStreamState()
                             }
                             is AgentEvent.UsageMetrics -> {
                                 promptTokens += followEvent.promptTokens
@@ -1432,26 +1460,40 @@ class ForgePalViewModel(
                     }
                 }
             } catch (_: CancellationException) {
-                if (buffer.isEmpty()) buffer.append("_Generation aborted._")
+                if (thinkState.visibleAnswer.isEmpty() && thinkState.reasoningText.isEmpty()) {
+                    val abortedText = "_Generation aborted._"
+                    buffer.append(abortedText)
+                    thinkState = com.example.ui.chat.ThinkStreamReducer.reduce(thinkState, abortedText)
+                }
             } catch (t: Throwable) {
                 errorMessage = "Connection or runtime error (${t.javaClass.simpleName}). Partial output preserved."
             } finally {
-                val finalContent = stripStopTokens(buffer.toString()).trim()
-                if (finalContent.isNotEmpty()) {
+                val finalized = com.example.ui.chat.ThinkStreamReducer.finalize(thinkState)
+                val finalVisible = com.example.ui.chat.ThinkStreamReducer
+                    .stripRawThinkTags(stripStopTokens(finalized.visibleAnswer))
+                    .trim()
+                val finalReasoning = com.example.ui.chat.ThinkStreamReducer
+                    .stripRawThinkTags(stripStopTokens(finalized.reasoningText))
+                    .trim()
+                if (finalVisible.isNotEmpty() || finalReasoning.isNotEmpty()) {
                     chatRepository.appendMessage(
                         ChatMessageEntity(
                             sessionId = sessionId,
                             role = MessageRole.ASSISTANT,
-                            content = finalContent,
-                            tokenCount = genTokens.takeIf { it > 0 } ?: (finalContent.length / 4),
+                            content = finalVisible,
+                            tokenCount = genTokens.takeIf { it > 0 } ?: ((finalVisible.length + finalReasoning.length) / 4),
                             costUsd = costUsd,
+                            toolCallJson = com.example.ui.chat.AssistantMessageMetadata.encodeReasoning(
+                                reasoning = finalReasoning,
+                                isUnclosed = finalized.isUnclosedAtEnd,
+                            ),
                             governanceStatus = govStatus,
                         ),
                     )
                 }
                 // Parse optional small-model tool proposals into a confirmation card (NEVER execute silently)
-                val parsedProposal = if (androidAppBridge != null && finalContent.isNotEmpty()) {
-                    com.example.core.tools.ToolCallParser.parse(finalContent)
+                val parsedProposal = if (androidAppBridge != null && finalVisible.isNotEmpty()) {
+                    com.example.core.tools.ToolCallParser.parse(finalVisible)
                         .firstNotNullOfOrNull { call -> androidAppBridge.buildPreview(call, customBindings) }
                 } else {
                     null
@@ -1461,6 +1503,8 @@ class ForgePalViewModel(
                         isStreaming = false,
                         isCheckingOutsideSources = false,
                         streamingBuffer = "",
+                        streamingReasoning = "",
+                        isThinkingActive = false,
                         lastError = errorMessage,
                         lastFailedPrompt = if (errorMessage != null) clean else null,
                         pendingToolPreview = parsedProposal,

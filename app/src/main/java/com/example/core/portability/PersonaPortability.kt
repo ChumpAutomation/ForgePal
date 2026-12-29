@@ -48,6 +48,14 @@ object PersonaPortability {
                     put("contextLength", p.contextLength)
                     put("governanceMode", p.governanceMode.name)
                     put("isAirGapped", p.isAirGapped)
+                    put("category", p.category)
+                    put("isSpicy18Plus", p.isSpicy18Plus)
+                    put("allowOutsideFetch", p.allowOutsideFetch)
+                    put("outsideFetchMode", p.outsideFetchMode)
+                    put("boundToolsJson", p.boundToolsJson)
+                    put("toneSarcasm", p.toneSarcasm.toDouble())
+                    put("toneVerbosity", p.toneVerbosity.toDouble())
+                    put("toneChaos", p.toneChaos.toDouble())
                 },
             )
         }
@@ -108,6 +116,16 @@ object PersonaPortability {
             val contextLength = obj.optInt("contextLength", 4096).coerceIn(512, 32768)
             val systemPrompt = obj.optString("systemPrompt").trim()
                 .ifEmpty { "You are a concise, privacy-first local AI assistant." }
+            val category = obj.optString("category", "Everyday Helpers").trim().ifEmpty { "Everyday Helpers" }
+            val isSpicy = obj.optBoolean("isSpicy18Plus", false)
+            val allowOutside = !isAirGapped && obj.optBoolean("allowOutsideFetch", false)
+            val fetchMode = obj.optString("outsideFetchMode", "OFF").uppercase()
+                .takeIf { it in setOf("OFF", "FALLBACK_WHEN_NOT_IN_PDF", "ALWAYS_ALLOWED") } ?: "OFF"
+            val boundToolsJson = obj.optJSONArray("boundTools")?.toString()
+                ?: obj.optString("boundToolsJson", "[]").ifBlank { "[]" }
+            val toneSarcasm = obj.optDouble("toneSarcasm", 0.0).toFloat().coerceIn(0f, 1f)
+            val toneVerbosity = obj.optDouble("toneVerbosity", 0.5).toFloat().coerceIn(0f, 1f)
+            val toneChaos = obj.optDouble("toneChaos", 0.0).toFloat().coerceIn(0f, 1f)
 
             personas += PersonaEntity(
                 id = rawId,
@@ -119,6 +137,14 @@ object PersonaPortability {
                 contextLength = contextLength,
                 governanceMode = governance,
                 isAirGapped = isAirGapped,
+                category = category,
+                isSpicy18Plus = isSpicy,
+                allowOutsideFetch = allowOutside,
+                outsideFetchMode = fetchMode,
+                boundToolsJson = boundToolsJson,
+                toneSarcasm = toneSarcasm,
+                toneVerbosity = toneVerbosity,
+                toneChaos = toneChaos,
             )
         }
 

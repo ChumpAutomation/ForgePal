@@ -39,4 +39,12 @@ data class PersonaEntity(
     val contextLength: Int = 4096,
     val governanceMode: GovernanceMode = GovernanceMode.OFF,
     val isAirGapped: Boolean = false,
+    val category: String = "Everyday Helpers",
+    val isSpicy18Plus: Boolean = false,
+    val allowOutsideFetch: Boolean = false,
+    val outsideFetchMode: String = "OFF",
+    val boundToolsJson: String = "[]",
+    val toneSarcasm: Float = 0f,
+    val toneVerbosity: Float = 0.5f,
+    val toneChaos: Float = 0f,
 )

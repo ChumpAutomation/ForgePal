@@ -152,6 +152,7 @@ dependencies {
   implementation(libs.llamacpp.kotlin)
   implementation(libs.android.tools.apksig)
   implementation(libs.android.tools.r8)
+  implementation(libs.pdfbox.android)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

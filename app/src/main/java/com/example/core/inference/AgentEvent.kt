@@ -57,6 +57,7 @@ data class InferenceRequest(
     val history: List<ChatTurn> = emptyList(),
     val modelIdOverride: String? = null,
     val temperature: Float = 0.6f,
+    val temperatureOverride: Float? = null,
     val grammarGbnf: String? = null,
     val toolsJsonSchema: String? = null,
     val maxTokens: Int = 1024,

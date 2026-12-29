@@ -244,6 +244,19 @@ class ForgePalViewModel(
         val refreshingUrlModelId: String? = null,
     )
 
+    internal val personaToneDebouncer = com.example.core.inference.PersonaToneDebouncer(
+        scope = viewModelScope,
+        debounceMs = 250L,
+        onCommit = { personaId, values ->
+            personaCatalogRepository?.updateToneSliders(
+                personaId = personaId,
+                sarcasm = values.sarcasm,
+                verbosity = values.verbosity,
+                chaos = values.chaos,
+            )
+        },
+    )
+
     val uiState: StateFlow<ModelManagerUiState> = combine(
         hardwareProfileFlow,
         catalogRepository.models,
@@ -299,11 +312,21 @@ class ForgePalViewModel(
     }.combine(
         combine(
             personaRepository.personas,
+            personaToneDebouncer.pendingByPersona,
             auditLogRepository.logs,
             chainReportFlow,
             isVerifyingChainFlow,
-        ) { personas, logs, report, verifying ->
-            GovernanceSlice(personas, logs, report, verifying)
+        ) { personas, pendingTones, logs, report, verifying ->
+            val overlaid = if (pendingTones.isEmpty()) {
+                personas
+            } else {
+                personas.map { p ->
+                    pendingTones[p.id]?.let { vals ->
+                        com.example.core.inference.PersonaToneTuning.applyValues(p, vals)
+                    } ?: p
+                }
+            }
+            GovernanceSlice(overlaid, logs, report, verifying)
         },
     ) { state, gov ->
         state.copy(
@@ -1063,6 +1086,11 @@ class ForgePalViewModel(
     }
 
     fun selectChatPersona(persona: PersonaEntity) {
+        chatTransientFlow.value.activePersonaId?.let { prevId ->
+            if (prevId != persona.id) {
+                personaToneDebouncer.flushNow(prevId)
+            }
+        }
         onActivePersonaChanged?.invoke(persona.id)
         chatTransientFlow.update {
             it.copy(
@@ -1155,7 +1183,8 @@ class ForgePalViewModel(
         val clean = prompt.trim()
         if (clean.isEmpty() || chatTransientFlow.value.isStreaming) return
         val sessionId = activeSessionIdFlow.value
-        val persona = resolveActivePersona()
+        val persona = personaToneDebouncer.effectivePersona(resolveActivePersona())
+        personaToneDebouncer.flushNow(persona.id)
         val cloudEscalate = chatTransientFlow.value.cloudEscalate && !persona.isAirGapped
         val targetProvider = if (cloudEscalate) InferenceProvider.CLOUD else persona.preferredProvider
         val effectiveLocalModelId = persona.modelId ?: lastUsedLocalModelId
@@ -1292,9 +1321,13 @@ class ForgePalViewModel(
                 enabledToolIds = enabledBuiltInTools,
                 customBindings = customBindings,
             )
+            val toneDirective = com.example.core.inference.PersonaToneTuning.buildToneDirective(persona)
+            val effectiveTemp = com.example.core.inference.PersonaToneTuning.effectiveTemperature(persona)
+            val effectiveMaxTokens = com.example.core.inference.PersonaToneTuning.effectiveMaxTokens(persona)
             val passiveContextBlock = com.example.core.knowledge.PersonaContextRetriever.formatPassiveContextBlock(gatheredCitations)
             val enrichedSystemPrompt = listOf(
                 effectiveSystemPrompt.trim(),
+                toneDirective,
                 bridgeToolHint,
                 passiveContextBlock,
             ).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -1336,8 +1369,9 @@ class ForgePalViewModel(
                         systemPrompt = enrichedSystemPrompt,
                         history = historyTurns,
                         toolsJsonSchema = toolsSchema,
-                        temperature = persona.temperature,
-                        maxTokens = persona.contextLength.coerceAtMost(2048),
+                        temperature = effectiveTemp,
+                        temperatureOverride = effectiveTemp,
+                        maxTokens = effectiveMaxTokens,
                     ),
                     cloudEscalate = cloudEscalate,
                 ).collect { event ->
@@ -1420,15 +1454,19 @@ class ForgePalViewModel(
                         ChatTurn(role = "user", content = clean),
                         ChatTurn(role = "assistant", content = thinkState.visibleAnswer.trim()),
                     )
+                    val followUpSystemPrompt = listOf(persona.systemPrompt.trim(), toneDirective)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n\n")
                     providerRouter.routeGenerate(
                         sessionId = sessionId,
                         persona = persona,
                         request = InferenceRequest(
                             prompt = "Tool result:\n$toolSummary\n\nAnswer the user concisely using this result (or plainly report the error if it failed).",
-                            systemPrompt = persona.systemPrompt,
+                            systemPrompt = followUpSystemPrompt,
                             history = followUpHistory,
-                            temperature = persona.temperature,
-                            maxTokens = persona.contextLength.coerceAtMost(1024),
+                            temperature = effectiveTemp,
+                            temperatureOverride = effectiveTemp,
+                            maxTokens = effectiveMaxTokens.coerceAtMost(1024),
                         ),
                         cloudEscalate = cloudEscalate,
                     ).collect { followEvent ->
@@ -1561,9 +1599,15 @@ class ForgePalViewModel(
     }
 
     fun updatePersonaTone(persona: PersonaEntity, sarcasm: Float, verbosity: Float, chaos: Float) {
-        viewModelScope.launch {
-            personaCatalogRepository?.updateToneSliders(persona.id, sarcasm, verbosity, chaos)
-        }
+        personaToneDebouncer.schedule(persona.id, sarcasm, verbosity, chaos)
+    }
+
+    fun schedulePersonaTone(persona: PersonaEntity, sarcasm: Float, verbosity: Float, chaos: Float) {
+        personaToneDebouncer.schedule(persona.id, sarcasm, verbosity, chaos)
+    }
+
+    fun flushPersonaTone(personaId: String? = null) {
+        personaToneDebouncer.flushNow(personaId)
     }
 
     fun updatePersonaOutsideFetch(personaId: String, allow: Boolean, mode: String) {

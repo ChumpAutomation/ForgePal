@@ -159,7 +159,7 @@ class ModelProviderRouter(
                         history = request.history,
                         grammarGbnf = request.grammarGbnf,
                         detectToolCalls = request.grammarGbnf != null || !request.toolsJsonSchema.isNullOrBlank(),
-                        temperature = persona.temperature,
+                        temperature = request.temperatureOverride ?: PersonaToneTuning.effectiveTemperature(persona),
                         maxTokens = request.maxTokens,
                     ),
                 )
@@ -168,7 +168,7 @@ class ModelProviderRouter(
             is RouteDecision.Cloud -> cloudEngine.generate(
                 request = request.copy(
                     systemPrompt = request.systemPrompt.ifBlank { persona.systemPrompt },
-                    temperature = persona.temperature,
+                    temperature = request.temperatureOverride ?: PersonaToneTuning.effectiveTemperature(persona),
                 ),
             ).onEach { event ->
                 if (event is AgentEvent.UsageMetrics && event.estimatedCostUsd > 0.0) {

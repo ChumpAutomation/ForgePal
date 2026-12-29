@@ -667,6 +667,8 @@ private fun ForgePalRoot(
                                 onCancelOutsideFetch = viewModel::cancelOutsideFetch,
                                 onConfirmToolAction = viewModel::confirmPendingToolAction,
                                 onCancelToolAction = viewModel::dismissPendingToolAction,
+                                onQuickTuneChange = viewModel::schedulePersonaTone,
+                                onQuickTuneCommit = viewModel::flushPersonaTone,
                                 prefillPrompt = pendingPrefillPrompt,
                                 onPrefillConsumed = { pendingPrefillPrompt = null },
                             )

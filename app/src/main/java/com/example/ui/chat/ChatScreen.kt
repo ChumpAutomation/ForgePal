@@ -155,6 +155,8 @@ fun ChatScreen(
     onCancelOutsideFetch: () -> Unit = {},
     onConfirmToolAction: (com.example.core.tools.ToolActionPreview, Map<String, String>) -> Unit = { _, _ -> },
     onCancelToolAction: () -> Unit = {},
+    onQuickTuneChange: (PersonaEntity, Float, Float, Float) -> Unit = { _, _, _, _ -> },
+    onQuickTuneCommit: (String) -> Unit = {},
     prefillPrompt: String? = null,
     onPrefillConsumed: () -> Unit = {},
 ) {
@@ -287,6 +289,16 @@ fun ChatScreen(
             onNewChat = onNewChat,
             onOpenProviders = onOpenProviders,
         )
+
+        // Front-and-center compact quick-tune tone bar (Sarcasm / Length / Chaos)
+        activePersona?.let { persona ->
+            PersonaQuickTuneBar(
+                persona = persona,
+                isStreaming = chatState.isStreaming,
+                onToneChange = onQuickTuneChange,
+                onToneCommit = onQuickTuneCommit,
+            )
+        }
 
         // Optional Everyday / Builder Pro mode strip
         if (experienceMode != null) {

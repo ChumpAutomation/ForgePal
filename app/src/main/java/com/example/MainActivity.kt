@@ -777,10 +777,11 @@ private fun ForgePalRoot(
                             val theForge = remember { theForgeProvider() }
                             val forgeGateState by theForge.store.gateState.collectAsStateWithLifecycle()
                             val byoCfg by theForge.byoSandboxStore.config.collectAsStateWithLifecycle()
-                            val byoSummary = if (byoCfg.isConfigured) {
-                                "Connected: ${byoCfg.displayName.ifBlank { byoCfg.serverUrl }}"
-                            } else {
-                                "Not configured · On-device only"
+                            val byoSummary = when {
+                                !byoCfg.isConfigured -> "Not configured · On-device only"
+                                byoCfg.syncMetadata.matchesServer(byoCfg.serverUrl) ->
+                                    "Connected: ${byoCfg.displayName.ifBlank { byoCfg.serverUrl }} · Synced ${byoCfg.syncMetadata.compilerVersion} (${byoCfg.syncMetadata.shortSha256})"
+                                else -> "Connected: ${byoCfg.displayName.ifBlank { byoCfg.serverUrl }} · Not synced"
                             }
                             val forgeSummary = when {
                                 !forgeGateState.isEnabled -> "Dormant · Air-gapped (0 sockets)"
@@ -1174,6 +1175,9 @@ private fun ForgePalRoot(
             onClear = { theForge.byoSandboxStore.clear() },
             onTestConnection = { url, token, allowLan ->
                 theForge.byoSandboxClient.checkHealth(url, token, allowLan)
+            },
+            onBootstrapToolchain = { url, token, allowLan, onState ->
+                theForge.byoSandboxClient.bootstrapToolchain(url, token, allowLan, onState)
             },
             onOpenHostGuideFaq = {
                 showByoSandboxDialog = false

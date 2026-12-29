@@ -1,6 +1,7 @@
 package com.chumpautomation.forgepal.theforge.sandbox
 
 import android.util.Base64
+import com.chumpautomation.forgepal.theforge.compiler.CompilerToolchainManager
 import com.chumpautomation.forgepal.theforge.data.ForgeIsolatedStore
 import com.chumpautomation.forgepal.theforge.data.ForgeProvider
 import com.chumpautomation.forgepal.theforge.data.ForgeWorkspaceStorage
@@ -9,8 +10,14 @@ import com.chumpautomation.forgepal.theforge.orchestrator.CompilerDiagnosticPars
 import com.chumpautomation.forgepal.theforge.orchestrator.LanHostValidator
 import com.chumpautomation.forgepal.theforge.orchestrator.OrchestratorCompileResult
 import com.chumpautomation.forgepal.theforge.orchestrator.SigningMode
-import com.example.core.security.ApiCredentialStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.addJsonObject
@@ -21,15 +28,22 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -39,13 +53,35 @@ data class SandboxHealthInfo(
     val cacheWarmed: Boolean = false,
 )
 
+class LanCleartextGuardInterceptor(
+    private val dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        if (req.url.scheme.equals("http", ignoreCase = true)) {
+            val base = "http://${req.url.host}:${req.url.port}"
+            if (LanHostValidator.validateLanBaseUrl(base, dnsResolver) == null) {
+                throw IOException("Blocked cleartext HTTP request to non-LAN host: ${req.url.host}")
+            }
+        }
+        return chain.proceed(req)
+    }
+}
+
 class ByoSandboxClient(
     private val gateStore: ForgeIsolatedStore,
     private val sandboxStore: ByoSandboxStore,
     private val storage: ForgeWorkspaceStorage,
-    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val toolchainManager: CompilerToolchainManager? = null,
+    private val stagingRootDir: File? = null,
+    private val maxBootstrapUploadAttempts: Int = 3,
+    private val dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
+    private val httpClient: OkHttpClient = defaultHttpClient(dnsResolver),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    private val _bootstrapState = MutableStateFlow<SandboxBootstrapState>(SandboxBootstrapState.Idle)
+    val bootstrapState: StateFlow<SandboxBootstrapState> = _bootstrapState.asStateFlow()
 
     suspend fun checkHealth(
         serverUrl: String,
@@ -53,10 +89,9 @@ class ByoSandboxClient(
         allowHttpOnLan: Boolean,
     ): Result<SandboxHealthInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val validated = ByoSandboxStore.validateSandboxUrl(serverUrl, allowHttpOnLan)
-                ?: throw IllegalArgumentException("Invalid sandbox URL or insecure HTTP for public host.")
-            val isLan = ApiCredentialStore.isLocalOrLanUrl(validated) ||
-                LanHostValidator.validateLanBaseUrl(validated) != null
+            val validated = ByoSandboxStore.validateSandboxUrl(serverUrl, allowHttpOnLan, dnsResolver)
+                ?: throw IllegalArgumentException("Invalid sandbox URL or insecure HTTP for non-LAN host.")
+            val isLan = LanHostValidator.validateLanBaseUrl(validated, dnsResolver) != null
             if (!isLan && !isCloudAllowed()) {
                 throw IOException(AirGapBoundaryInterceptor.AIR_GAP_BLOCKED_MESSAGE)
             }
@@ -77,6 +112,312 @@ class ByoSandboxClient(
         }
     }
 
+    /**
+     * Post-auth idempotent toolchain bootstrap flow (`POST /v1/sandbox/bootstrap`).
+     * Uploads a hash-verified compiler/signer manifest + available local artifacts while enforcing
+     * `EPHEMERAL_DEBUG_ONLY` signing (never transmitting release keystores) and rolling back cleanly
+     * on any error or interruption so local on-device compilation remains intact.
+     */
+    suspend fun bootstrapToolchain(
+        serverUrl: String,
+        apiToken: String,
+        allowHttpOnLan: Boolean,
+        onState: (SandboxBootstrapState) -> Unit = {},
+    ): Result<SandboxBootstrapState.Synced> = withContext(Dispatchers.IO) {
+        fun emitState(state: SandboxBootstrapState) {
+            _bootstrapState.value = state
+            onState(state)
+        }
+
+        val cleanToken = apiToken.trim()
+        if (cleanToken.isEmpty()) {
+            val msg = "API token is required before syncing toolchain."
+            emitState(SandboxBootstrapState.Failed(msg, rolledBack = true, localFallbackIntact = true))
+            return@withContext Result.failure(IllegalArgumentException(msg))
+        }
+
+        val base = ByoSandboxStore.validateSandboxUrl(serverUrl, allowHttpOnLan, dnsResolver)
+            ?: run {
+                val msg = if (allowHttpOnLan) {
+                    "Invalid sandbox URL or insecure cleartext HTTP for non-LAN host."
+                } else {
+                    "HTTPS required for public sandbox URL (enable 'Allow HTTP on LAN' for RFC1918/loopback)."
+                }
+                emitState(SandboxBootstrapState.Failed(msg, rolledBack = true, localFallbackIntact = true))
+                return@withContext Result.failure(IllegalArgumentException(msg))
+            }
+
+        val isLan = LanHostValidator.validateLanBaseUrl(base, dnsResolver) != null
+        if (!isLan && !isCloudAllowed()) {
+            val msg = "${AirGapBoundaryInterceptor.AIR_GAP_BLOCKED_MESSAGE}: Enable Hybrid Mode with a cloud provider before syncing to a public remote sandbox. Local compiler stays active."
+            emitState(SandboxBootstrapState.Failed(msg, rolledBack = true, localFallbackIntact = true))
+            return@withContext Result.failure(IOException(msg))
+        }
+
+        var stagedBundle: StagedBootstrapBundle? = null
+        val previousSync = sandboxStore.config.value.syncMetadata
+
+        try {
+            emitState(SandboxBootstrapState.Packaging)
+            val stagingDir = stagingRootDir ?: File(System.getProperty("java.io.tmpdir"), "forgepal_sandbox_bootstrap")
+            val bundle = SandboxBundlePackager.stageBundle(
+                stagingDir = stagingDir,
+                toolchainManager = toolchainManager,
+            )
+            stagedBundle = bundle
+            val idempotencyKey = "${bundle.bundleVersion}:${bundle.bundleSha256}"
+
+            // Phase 1: Idempotent version + hash check
+            emitState(SandboxBootstrapState.CheckingVersion)
+            val checkBody = buildJsonObject {
+                put("phase", "check")
+                put("compilerVersion", bundle.compilerVersion)
+                put("signerVersion", bundle.signerVersion)
+                put("bundleVersion", bundle.bundleVersion)
+                put("bundleSha256", bundle.bundleSha256)
+                put("sizeBytes", bundle.sizeBytes)
+                put("includedArtifactCount", bundle.includedArtifactCount)
+                put("signingPolicy", bundle.signingPolicy.wireValue)
+                put("allowPersistentReleaseKeys", false)
+            }.toString()
+
+            val checkReq = Request.Builder()
+                .url("$base$BOOTSTRAP_PATH")
+                .header("Authorization", "Bearer $cleanToken")
+                .header("Idempotency-Key", idempotencyKey)
+                .header("X-ForgePal-Bootstrap-Phase", "check")
+                .header("X-ForgePal-Compiler-Version", bundle.compilerVersion)
+                .header("X-ForgePal-Signer-Version", bundle.signerVersion)
+                .header("X-ForgePal-Bundle-Version", bundle.bundleVersion)
+                .header("X-ForgePal-Bundle-Sha256", bundle.bundleSha256)
+                .header("X-ForgePal-Signing-Policy", bundle.signingPolicy.wireValue)
+                .post(checkBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            var serverNeedsUpload = true
+            httpClient.newCall(checkReq).execute().use { res ->
+                val raw = res.body?.string().orEmpty()
+                if (res.code == 401 || res.code == 403 || res.code == 400 || res.code == 404) {
+                    throw IOException("Bootstrap check rejected (HTTP ${res.code}): ${raw.take(240)}")
+                }
+                if (!res.isSuccessful && res.code != 409) {
+                    throw IOException("Bootstrap check failed (HTTP ${res.code}): ${raw.take(240)}")
+                }
+                if (res.isSuccessful && raw.isNotBlank()) {
+                    val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                    if (obj != null) {
+                        val policy = obj["signingPolicy"]?.jsonPrimitive?.content.orEmpty()
+                        if (policy.isNotBlank() && policy != RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue) {
+                            throw SecurityException(
+                                "Remote sandbox requested forbidden signingPolicy '$policy'; only EPHEMERAL_DEBUG_ONLY is allowed.",
+                            )
+                        }
+                        val status = obj["status"]?.jsonPrimitive?.content.orEmpty().lowercase()
+                        val alreadySynced = status == "up_to_date" || obj["synced"]?.jsonPrimitive?.booleanOrNull == true
+                        if (alreadySynced) {
+                            val verified = verifyBootstrapResponse(obj, bundle, skippedUpload = true)
+                            persistSyncIfMatching(base, verified)
+                            emitState(verified)
+                            return@withContext Result.success(verified)
+                        }
+                        if (status == "upload_required" || status == "missing" || status == "stale") {
+                            serverNeedsUpload = true
+                        }
+                    }
+                }
+            }
+
+            if (!serverNeedsUpload) {
+                throw IOException("Bootstrap check returned unexpected state.")
+            }
+
+            // Phase 2: Hash-verified bundle upload with bounded retries
+            val parentJob = currentCoroutineContext()[Job]
+            val maxAttempts = maxBootstrapUploadAttempts.coerceAtLeast(1)
+            var lastError: Exception? = null
+
+            for (attempt in 1..maxAttempts) {
+                if (parentJob?.isActive == false) {
+                    throw CancellationException("Bootstrap upload cancelled.")
+                }
+                emitState(
+                    SandboxBootstrapState.Uploading(
+                        bytesSent = 0L,
+                        totalBytes = bundle.sizeBytes,
+                        attempt = attempt,
+                        maxAttempts = maxAttempts,
+                        message = if (attempt == 1) {
+                            "Uploading compiler/signer bundle (${bundle.bundleVersion})..."
+                        } else {
+                            "Retrying bundle upload ($attempt/$maxAttempts)..."
+                        },
+                    ),
+                )
+
+                val uploadBody = ProgressFileRequestBody(
+                    file = bundle.bundleFile,
+                    mediaType = ZIP_MEDIA_TYPE,
+                    parentJob = parentJob,
+                ) { sent, total ->
+                    emitState(
+                        SandboxBootstrapState.Uploading(
+                            bytesSent = sent,
+                            totalBytes = total,
+                            attempt = attempt,
+                            maxAttempts = maxAttempts,
+                            message = if (attempt == 1) {
+                                "Uploading compiler/signer bundle..."
+                            } else {
+                                "Retrying bundle upload ($attempt/$maxAttempts)..."
+                            },
+                        ),
+                    )
+                }
+
+                val uploadReq = Request.Builder()
+                    .url("$base$BOOTSTRAP_PATH")
+                    .header("Authorization", "Bearer $cleanToken")
+                    .header("Idempotency-Key", idempotencyKey)
+                    .header("X-ForgePal-Bootstrap-Phase", "upload")
+                    .header("X-ForgePal-Compiler-Version", bundle.compilerVersion)
+                    .header("X-ForgePal-Signer-Version", bundle.signerVersion)
+                    .header("X-ForgePal-Bundle-Version", bundle.bundleVersion)
+                    .header("X-ForgePal-Bundle-Sha256", bundle.bundleSha256)
+                    .header("X-ForgePal-Signing-Policy", bundle.signingPolicy.wireValue)
+                    .post(uploadBody)
+                    .build()
+
+                try {
+                    httpClient.newCall(uploadReq).execute().use { res ->
+                        val raw = res.body?.string().orEmpty()
+                        if (res.code == 422 || raw.contains("hash_mismatch", ignoreCase = true)) {
+                            throw IllegalStateException(
+                                "Bundle SHA-256 mismatch reported by server (HTTP ${res.code}). Upload rolled back.",
+                            )
+                        }
+                        if (res.code == 400 || res.code == 401 || res.code == 403 || res.code == 404) {
+                            throw IllegalStateException(
+                                "Bootstrap upload rejected (HTTP ${res.code}): ${raw.take(240)}",
+                            )
+                        }
+                        if (res.code == 408 || res.code == 429 || res.code >= 500) {
+                            throw IOException("Transient server error HTTP ${res.code}: ${raw.take(200)}")
+                        }
+                        if (!res.isSuccessful) {
+                            throw IllegalStateException("Bootstrap upload failed HTTP ${res.code}: ${raw.take(240)}")
+                        }
+
+                        emitState(SandboxBootstrapState.Verifying)
+                        val obj = json.parseToJsonElement(raw).jsonObject
+                        val verified = verifyBootstrapResponse(obj, bundle, skippedUpload = false)
+                        persistSyncIfMatching(base, verified)
+                        emitState(verified)
+                        return@withContext Result.success(verified)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (ioe: IOException) {
+                    lastError = ioe
+                    if (attempt < maxAttempts) {
+                        delay(150L * attempt)
+                    }
+                }
+            }
+
+            throw lastError ?: IOException("Bootstrap upload failed after $maxAttempts attempts.")
+        } catch (ce: CancellationException) {
+            restoreSyncMetadata(previousSync)
+            emitState(
+                SandboxBootstrapState.Failed(
+                    message = "Toolchain sync cancelled. Rolled back cleanly; local compiler intact.",
+                    rolledBack = true,
+                    localFallbackIntact = true,
+                ),
+            )
+            throw ce
+        } catch (t: Throwable) {
+            restoreSyncMetadata(previousSync)
+            val msg = t.message ?: t.javaClass.simpleName
+            emitState(
+                SandboxBootstrapState.Failed(
+                    message = "$msg Local compiler fallback remains intact.",
+                    rolledBack = true,
+                    localFallbackIntact = true,
+                ),
+            )
+            return@withContext Result.failure(t)
+        } finally {
+            stagedBundle?.bundleFile?.let { file ->
+                if (file.exists()) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    private fun verifyBootstrapResponse(
+        obj: kotlinx.serialization.json.JsonObject,
+        bundle: StagedBootstrapBundle,
+        skippedUpload: Boolean,
+    ): SandboxBootstrapState.Synced {
+        val policy = obj["signingPolicy"]?.jsonPrimitive?.content.orEmpty()
+        if (policy.isNotBlank() && policy != RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue) {
+            throw SecurityException(
+                "Remote sandbox returned forbidden signingPolicy '$policy'; only EPHEMERAL_DEBUG_ONLY is permitted.",
+            )
+        }
+        val remoteSha = obj["bundleSha256"]?.jsonPrimitive?.content?.trim()?.lowercase().orEmpty()
+        if (remoteSha.isEmpty() || !remoteSha.equals(bundle.bundleSha256, ignoreCase = true)) {
+            throw IllegalStateException(
+                "Bundle SHA-256 mismatch: expected ${bundle.bundleSha256.take(12)}, server echoed '${remoteSha.take(12).ifBlank { "empty" }}'.",
+            )
+        }
+        val remoteCompiler = obj["compilerVersion"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (remoteCompiler.isNotEmpty() && remoteCompiler != bundle.compilerVersion) {
+            throw IllegalStateException(
+                "Compiler version mismatch: expected ${bundle.compilerVersion}, server reported $remoteCompiler.",
+            )
+        }
+        val remoteSigner = obj["signerVersion"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (remoteSigner.isNotEmpty() && remoteSigner != bundle.signerVersion) {
+            throw IllegalStateException(
+                "Signer version mismatch: expected ${bundle.signerVersion}, server reported $remoteSigner.",
+            )
+        }
+        return SandboxBootstrapState.Synced(
+            compilerVersion = remoteCompiler.ifEmpty { bundle.compilerVersion },
+            signerVersion = remoteSigner.ifEmpty { bundle.signerVersion },
+            bundleVersion = obj["bundleVersion"]?.jsonPrimitive?.content?.trim().orEmpty().ifEmpty { bundle.bundleVersion },
+            bundleSha256 = bundle.bundleSha256,
+            signingPolicy = RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue,
+            skippedUpload = skippedUpload,
+            serverMessage = obj["message"]?.jsonPrimitive?.content.orEmpty(),
+        )
+    }
+
+    private fun persistSyncIfMatching(serverUrl: String, synced: SandboxBootstrapState.Synced) {
+        val currentUrl = sandboxStore.config.value.serverUrl.trim().trimEnd('/')
+        if (currentUrl.equals(serverUrl.trim().trimEnd('/'), ignoreCase = true)) {
+            sandboxStore.saveSyncMetadata(
+                SandboxSyncMetadata(
+                    syncedServerUrl = serverUrl.trim().trimEnd('/'),
+                    compilerVersion = synced.compilerVersion,
+                    signerVersion = synced.signerVersion,
+                    bundleVersion = synced.bundleVersion,
+                    bundleSha256 = synced.bundleSha256,
+                    signingPolicy = synced.signingPolicy,
+                    syncedAtEpochMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    private fun restoreSyncMetadata(previous: SandboxSyncMetadata) {
+        if (sandboxStore.config.value.syncMetadata != previous) {
+            sandboxStore.saveSyncMetadata(previous)
+        }
+    }
+
     suspend fun runRemoteBuild(
         workspaceId: String,
         signingMode: SigningMode,
@@ -92,14 +433,13 @@ class ByoSandboxClient(
                 rawLog = "BYO Remote Cloud Sandbox is not configured. Open BYO Sandbox Setup to enter your Server URL and API Token.",
             )
         }
-        val base = ByoSandboxStore.validateSandboxUrl(cfg.serverUrl, cfg.allowHttpOnLan)
+        val base = ByoSandboxStore.validateSandboxUrl(cfg.serverUrl, cfg.allowHttpOnLan, dnsResolver)
             ?: return@withContext OrchestratorCompileResult(
                 success = false,
                 exitCode = -1,
-                rawLog = "Invalid BYO sandbox URL or insecure cleartext HTTP on public host.",
+                rawLog = "Invalid BYO sandbox URL or insecure cleartext HTTP on non-LAN host.",
             )
-        val isLan = ApiCredentialStore.isLocalOrLanUrl(base) ||
-            LanHostValidator.validateLanBaseUrl(base) != null
+        val isLan = LanHostValidator.validateLanBaseUrl(base, dnsResolver) != null
         if (!isLan && !isCloudAllowed()) {
             return@withContext OrchestratorCompileResult(
                 success = false,
@@ -131,8 +471,12 @@ class ByoSandboxClient(
                 }
             }
 
+            if (signingMode == SigningMode.RELEASE_USER_KEYSTORE) {
+                emit("Policy note: release signing keys remain strictly on-device; remote worker builds use EPHEMERAL_DEBUG_ONLY signing.", false)
+            }
             val buildBody = buildJsonObject {
-                put("buildType", if (signingMode == SigningMode.RELEASE_USER_KEYSTORE) "RELEASE" else "DEBUG")
+                put("buildType", "DEBUG")
+                put("signingPolicy", RemoteSigningPolicy.EPHEMERAL_DEBUG_ONLY.wireValue)
             }.toString()
             val buildReq = Request.Builder()
                 .url("$base/api/v1/projects/$workspaceId/builds")
@@ -277,13 +621,16 @@ class ByoSandboxClient(
         }
     }
 
-    private fun buildSyncPayload(treeDir: File): String = buildJsonObject {
+    internal fun buildSyncPayload(treeDir: File): String = buildJsonObject {
         putJsonArray("files") {
             if (treeDir.exists()) {
                 treeDir.walkTopDown()
                     .filter { it.isFile }
                     .forEach { file ->
                         val rel = file.relativeTo(treeDir).invariantSeparatorsPath
+                        if (SandboxBundlePackager.isForbiddenSigningPath(rel)) {
+                            return@forEach
+                        }
                         val bytes = file.readBytes()
                         val sha = sha256Hex(bytes)
                         val isBinary = isBinaryFile(rel, bytes)
@@ -317,11 +664,43 @@ class ByoSandboxClient(
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    companion object {
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val BINARY_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "ttf", "otf", "jar", "keystore", "jks", "p12")
+    private class ProgressFileRequestBody(
+        private val file: File,
+        private val mediaType: MediaType,
+        private val parentJob: Job?,
+        private val onProgress: (Long, Long) -> Unit,
+    ) : RequestBody() {
+        override fun contentType(): MediaType = mediaType
+        override fun contentLength(): Long = file.length()
+        override fun writeTo(sink: BufferedSink) {
+            val total = file.length()
+            val buffer = ByteArray(32 * 1024)
+            var sent = 0L
+            FileInputStream(file).use { input ->
+                while (true) {
+                    if (parentJob?.isActive == false) {
+                        throw IOException("Upload cancelled.")
+                    }
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    sink.write(buffer, 0, read)
+                    sent += read
+                    onProgress(sent, total)
+                }
+            }
+        }
+    }
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    companion object {
+        const val BOOTSTRAP_PATH = "/v1/sandbox/bootstrap"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val ZIP_MEDIA_TYPE = "application/zip".toMediaType()
+        private val BINARY_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "ttf", "otf", "jar")
+
+        fun defaultHttpClient(
+            dnsResolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
+        ): OkHttpClient = OkHttpClient.Builder()
+            .addInterceptor(LanCleartextGuardInterceptor(dnsResolver))
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(20L, TimeUnit.SECONDS)

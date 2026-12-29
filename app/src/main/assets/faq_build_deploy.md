@@ -125,7 +125,8 @@ Tap **Test** to verify `/health` before saving. Remember that public HTTPS sandb
 tags: api, rest, sse, sync, artifact, self-hosted
 Any minimal Docker/Cloud Run/home-lab container exposing these bearer-authenticated endpoints works with ForgePal's BYO client:
 - `GET /health` -> `{"status":"ok","androidSdkVersion":36,"cacheWarmed":true}`
-- `POST /api/v1/projects/{workspaceId}/sync` -> accepts `{"files":[{"path":"...","sha256":"...","encoding":"utf-8|base64","content":"..."}]}`
-- `POST /api/v1/projects/{workspaceId}/builds` -> accepts `{"buildType":"DEBUG|RELEASE"}`, returns `{"buildId":"..."}`
+- `POST /v1/sandbox/bootstrap` -> two-phase idempotent compiler/signer sync (`Idempotency-Key`, `X-ForgePal-Bootstrap-Phase: check|upload`, `X-ForgePal-Bundle-Sha256`, `X-ForgePal-Signing-Policy: EPHEMERAL_DEBUG_ONLY`); `check` returns `{"status":"up_to_date"|"upload_required","compilerVersion":"...","signerVersion":"...","bundleVersion":"...","bundleSha256":"...","signingPolicy":"EPHEMERAL_DEBUG_ONLY"}`, `upload` accepts `application/zip` and echoes the verified SHA-256 + versions (HTTP `422` on mismatch triggers clean client rollback). Release signing keys (`.jks`/`.keystore`/`.p12`) are never uploaded.
+- `POST /api/v1/projects/{workspaceId}/sync` -> accepts `{"files":[{"path":"...","sha256":"...","encoding":"utf-8|base64","content":"..."}]}` (signing key files excluded automatically)
+- `POST /api/v1/projects/{workspaceId}/builds` -> accepts `{"buildType":"DEBUG","signingPolicy":"EPHEMERAL_DEBUG_ONLY"}`, returns `{"buildId":"..."}`
 - `GET /api/v1/builds/{buildId}/events` -> `text/event-stream` SSE emitting `id:` + `data: {"seq":1,"progressPercent":35,"message":"...","done":false,"success":false}` (ForgePal reconnects with `Last-Event-ID` and deduplicates by `seq`)
 - `GET /api/v1/builds/{buildId}/artifact` -> streams the signed APK/AAB supporting HTTP `Range` (`206 Partial Content`) resume.

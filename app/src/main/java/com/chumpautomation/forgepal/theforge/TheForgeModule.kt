@@ -64,15 +64,17 @@ class TheForgeModule(
 
     val storage: ForgeWorkspaceStorage = ForgeWorkspaceStorage(appContext.filesDir)
 
+    val toolchainManager: CompilerToolchainManager = CompilerToolchainManager(appContext)
+
     val byoSandboxStore: ByoSandboxStore = ByoSandboxStore(appContext)
 
     val byoSandboxClient: ByoSandboxClient = ByoSandboxClient(
         gateStore = store,
         sandboxStore = byoSandboxStore,
         storage = storage,
+        toolchainManager = toolchainManager,
+        stagingRootDir = File(appContext.cacheDir, "sandbox_bootstrap"),
     )
-
-    val toolchainManager: CompilerToolchainManager = CompilerToolchainManager(appContext)
 
     val releaseKeystoreStore: ReleaseKeystoreStore = ReleaseKeystoreStore(appContext)
 

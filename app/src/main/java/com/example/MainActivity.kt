@@ -115,6 +115,8 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
 
         val container = (application as ForgePalApp).container
+        val prefillPrompt = intent?.getStringExtra(com.example.ui.everyday.ShareQuickActionActivity.EXTRA_PREFILL_PROMPT)
+        val preferredPersonaId = intent?.getStringExtra(com.example.ui.everyday.ShareQuickActionActivity.EXTRA_PREFERRED_PERSONA_ID)
 
         setContent {
             var isDarkTheme by rememberSaveable { mutableStateOf(true) }
@@ -128,6 +130,9 @@ class MainActivity : FragmentActivity() {
                     theForgeProvider = { container.theForge },
                     isDarkTheme = isDarkTheme,
                     onToggleTheme = { isDarkTheme = !isDarkTheme },
+                    container = container,
+                    initialPrefillPrompt = prefillPrompt,
+                    initialPreferredPersonaId = preferredPersonaId,
                 )
             }
         }
@@ -163,6 +168,9 @@ private fun ForgePalRoot(
     theForgeProvider: () -> TheForgeModule,
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit,
+    container: AppContainer,
+    initialPrefillPrompt: String? = null,
+    initialPreferredPersonaId: String? = null,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val chatState by viewModel.chatState.collectAsStateWithLifecycle()
@@ -172,8 +180,68 @@ private fun ForgePalRoot(
     val gitHubBusy by viewModel.gitHubBusy.collectAsStateWithLifecycle()
     val workspaceFileCount by viewModel.workspaceFileCount.collectAsStateWithLifecycle()
     val gitHubPushSources by viewModel.gitHubPushSources.collectAsStateWithLifecycle()
+    val quickNotes by (viewModel.quickNotesFlow ?: kotlinx.coroutines.flow.flowOf(emptyList()))
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val allToolBindings by (viewModel.allToolBindingsFlow ?: kotlinx.coroutines.flow.flowOf(emptyList()))
+        .collectAsStateWithLifecycle(initialValue = emptyList())
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+
+    var experienceMode by remember {
+        mutableStateOf(
+            if (container.experienceMode == "BUILDER_PRO") {
+                com.example.ui.everyday.AppExperienceMode.BUILDER_PRO
+            } else {
+                com.example.ui.everyday.AppExperienceMode.EVERYDAY
+            },
+        )
+    }
+    var pendingPrefillPrompt by remember { mutableStateOf(initialPrefillPrompt) }
+    var knowledgePersona by remember { mutableStateOf<PersonaEntity?>(null) }
+    var showStarterOnboarding by remember {
+        mutableStateOf(
+            !"robolectric".equals(Build.FINGERPRINT, ignoreCase = true) &&
+                !container.starterOnboardingDismissed,
+        )
+    }
+    LaunchedEffect(initialPreferredPersonaId, uiState.personas) {
+        if (!initialPreferredPersonaId.isNullOrBlank()) {
+            uiState.personas.firstOrNull { it.id == initialPreferredPersonaId }?.let {
+                viewModel.selectChatPersona(it)
+            }
+        }
+    }
+
+    val pdfMultiPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val persona = knowledgePersona ?: return@rememberLauncherForActivityResult
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        uris.forEach { uri ->
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            val displayName = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null,
+                )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Guide.pdf"
+            com.example.core.knowledge.PdfIngestionWorker.enqueuePdfImport(
+                context = context,
+                personaId = persona.id,
+                pdfUri = uri,
+                displayName = displayName,
+            )
+        }
+        viewModel.notifyMessage("Queued ${uris.size} PDF(s) for offline indexing.")
+    }
 
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -185,9 +253,10 @@ private fun ForgePalRoot(
     val isProvidersRoute = currentDestination?.hasRoute(ForgePalRoute.Providers::class) == true
     val isVoiceApiRoute = currentDestination?.hasRoute(ForgePalRoute.VoiceApi::class) == true
     val isAuditRoute = currentDestination?.hasRoute(ForgePalRoute.Audit::class) == true
+    val isToolBindingsRoute = currentDestination?.hasRoute(ForgePalRoute.ToolBindings::class) == true
     val isTheForgeRoute = currentDestination?.route == ROUTE_THE_FORGE
     val isForgeFaqRoute = currentDestination?.route?.startsWith(ROUTE_FORGE_FAQ) == true
-    val isSubRoute = isProvidersRoute || isVoiceApiRoute || isAuditRoute || isTheForgeRoute || isForgeFaqRoute
+    val isSubRoute = isProvidersRoute || isVoiceApiRoute || isAuditRoute || isToolBindingsRoute || isTheForgeRoute || isForgeFaqRoute
     val currentTopTab = activeTopLevelTab ?: ForgePalTopLevelTab.CHAT
 
     var showByoSandboxDialog by remember { mutableStateOf(false) }
@@ -586,6 +655,20 @@ private fun ForgePalRoot(
                                 onSwitchCloudEscalate = viewModel::escalateCloudAndRetry,
                                 isLocalNativeAvailable = uiState.isLocalNativeAvailable,
                                 onNotify = viewModel::notifyMessage,
+                                experienceMode = experienceMode,
+                                recentQuickNotes = quickNotes,
+                                onSwitchExperienceMode = { mode ->
+                                    experienceMode = mode
+                                    container.experienceMode = mode.name
+                                },
+                                onOpenTheForge = {
+                                    navController.navigate(ROUTE_THE_FORGE) { launchSingleTop = true }
+                                },
+                                onCancelOutsideFetch = viewModel::cancelOutsideFetch,
+                                onConfirmToolAction = viewModel::confirmPendingToolAction,
+                                onCancelToolAction = viewModel::dismissPendingToolAction,
+                                prefillPrompt = pendingPrefillPrompt,
+                                onPrefillConsumed = { pendingPrefillPrompt = null },
                             )
                         }
 
@@ -669,6 +752,10 @@ private fun ForgePalRoot(
                                 onImportJsonText = viewModel::importPersonasJson,
                                 exportPreviewJson = exportPreviewJson,
                                 onClearExportPreview = viewModel::clearExportPreview,
+                                onClonePersona = viewModel::clonePersona,
+                                onOpenPersonaKnowledge = { persona -> knowledgePersona = persona },
+                                onUpdatePersonaTone = viewModel::updatePersonaTone,
+                                onTogglePersonaTool = viewModel::togglePersonaBoundTool,
                             )
                         }
 
@@ -739,6 +826,19 @@ private fun ForgePalRoot(
                                 },
                                 byoSandboxSummary = byoSummary,
                                 onOpenByoSandbox = { showByoSandboxDialog = true },
+                                isEverydayMode = experienceMode == com.example.ui.everyday.AppExperienceMode.EVERYDAY,
+                                onToggleEverydayMode = { everyday ->
+                                    val next = if (everyday) {
+                                        com.example.ui.everyday.AppExperienceMode.EVERYDAY
+                                    } else {
+                                        com.example.ui.everyday.AppExperienceMode.BUILDER_PRO
+                                    }
+                                    experienceMode = next
+                                    container.experienceMode = next.name
+                                },
+                                onOpenToolBindings = {
+                                    navController.navigate(ForgePalRoute.ToolBindings) { launchSingleTop = true }
+                                },
                             )
                         }
 
@@ -915,6 +1015,17 @@ private fun ForgePalRoot(
                                 onNavigateBack = { navController.navigateUp() },
                             )
                         }
+
+                        composable<ForgePalRoute.ToolBindings> {
+                            com.example.ui.everyday.ToolBindingsScreen(
+                                customBindings = allToolBindings,
+                                activePersonaId = chatState.activePersonaId ?: uiState.personas.firstOrNull()?.id.orEmpty().ifBlank { "persona-offline-general" },
+                                isGlobalAirGapActive = container.isGlobalAirGapActive(),
+                                onAddCustomBinding = viewModel::addCustomToolBinding,
+                                onDeleteBinding = viewModel::deleteCustomToolBinding,
+                                onNotify = viewModel::notifyMessage,
+                            )
+                        }
                     }
                 }
             }
@@ -1069,5 +1180,51 @@ private fun ForgePalRoot(
                 }
             },
         )
+    }
+
+    knowledgePersona?.let { kp ->
+        val freshPersona = uiState.personas.firstOrNull { it.id == kp.id } ?: kp
+        val docsFlow = remember(freshPersona.id) {
+            viewModel.observeDocumentsForPersona(freshPersona.id) ?: kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+        val docs by docsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+        com.example.ui.everyday.PersonaKnowledgeSheet(
+            persona = freshPersona,
+            documents = docs,
+            isGlobalAirGapActive = container.isGlobalAirGapActive(),
+            onAddPdfs = {
+                pdfMultiPickerLauncher.launch(arrayOf("application/pdf"))
+            },
+            onDeleteDocument = viewModel::deletePersonaDocument,
+            onUpdateOutsideFetch = { allow, mode ->
+                viewModel.updatePersonaOutsideFetch(freshPersona.id, allow, mode)
+            },
+            onDismiss = { knowledgePersona = null },
+        )
+    }
+
+    val hasReadyModel = uiState.allModels.any { it.status == com.example.data.local.entity.ModelStatus.READY }
+    if (showStarterOnboarding && !hasReadyModel && uiState.allModels.isNotEmpty()) {
+        val recommendation = remember(uiState.hardwareProfile, uiState.allModels) {
+            com.example.ui.everyday.DeviceStarterProfiler.recommendStarterModel(
+                profile = uiState.hardwareProfile,
+                models = uiState.allModels,
+            )
+        }
+        if (recommendation != null) {
+            com.example.ui.everyday.StarterOnboardingSheet(
+                recommendation = recommendation,
+                onDownloadStarter = { model ->
+                    container.starterOnboardingDismissed = true
+                    showStarterOnboarding = false
+                    viewModel.startDownload(model)
+                    navigateTopLevel(ForgePalTopLevelTab.MODELS)
+                },
+                onDismiss = {
+                    container.starterOnboardingDismissed = true
+                    showStarterOnboarding = false
+                },
+            )
+        }
     }
 }

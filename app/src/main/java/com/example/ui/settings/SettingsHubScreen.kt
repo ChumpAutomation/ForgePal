@@ -59,6 +59,9 @@ fun SettingsHubScreen(
     onOpenForgeFaq: () -> Unit = {},
     byoSandboxSummary: String = "Not configured · On-device only",
     onOpenByoSandbox: () -> Unit = {},
+    isEverydayMode: Boolean = true,
+    onToggleEverydayMode: (Boolean) -> Unit = {},
+    onOpenToolBindings: () -> Unit = {},
 ) {
     val semantic = ForgePalTheme.semanticColors
 
@@ -284,6 +287,57 @@ fun SettingsHubScreen(
                     accentContainer = MaterialTheme.colorScheme.primaryContainer,
                     testTag = "settings_open_forge_faq",
                     onClick = onOpenForgeFaq,
+                )
+            }
+
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { onToggleEverydayMode(!isEverydayMode) },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Everyday Mode",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (isEverydayMode) {
+                                    "Zero-jargon starter layout · The Forge still one tap away"
+                                } else {
+                                    "Builder Pro layout active"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = isEverydayMode,
+                            onCheckedChange = onToggleEverydayMode,
+                            modifier = Modifier.testTag("settings_toggle_everyday_mode"),
+                        )
+                    }
+                }
+            }
+
+            item {
+                SettingsNavCard(
+                    title = "External App & Tool Bindings",
+                    subtitle = "Alarms, Calendar, SMS/Email drafts, Maps, Contacts, URI links & webhooks",
+                    icon = Icons.Filled.Build,
+                    accent = semantic.optimal,
+                    accentContainer = semantic.optimalContainer,
+                    testTag = "settings_open_tool_bindings",
+                    onClick = onOpenToolBindings,
                 )
             }
         }

@@ -92,10 +92,25 @@ fun PersonasScreen(
     onImportJsonText: (String) -> Unit = {},
     exportPreviewJson: String? = null,
     onClearExportPreview: () -> Unit = {},
+    onClonePersona: (PersonaEntity) -> Unit = {},
+    onOpenPersonaKnowledge: (PersonaEntity) -> Unit = {},
+    onUpdatePersonaTone: (PersonaEntity, Float, Float, Float) -> Unit = { _, _, _, _ -> },
+    onTogglePersonaTool: (PersonaEntity, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val modelsById = remember(models) { models.associateBy { it.id } }
     val semantic = ForgePalTheme.semanticColors
     var showPasteImportDialog by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedCategory by remember { mutableStateOf("All") }
+    var showSpicy18Plus by remember { mutableStateOf(false) }
+    val visiblePersonas = remember(personas, searchQuery, selectedCategory, showSpicy18Plus) {
+        com.example.ui.everyday.filterPersonasForCatalog(
+            personas = personas,
+            query = searchQuery,
+            selectedCategory = selectedCategory,
+            showSpicy18Plus = showSpicy18Plus,
+        )
+    }
 
     Column(
         modifier = modifier.fillMaxSize(),
@@ -118,11 +133,19 @@ fun PersonasScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Portable Room-persisted routing profiles, context windows, and tool permissions (zero cloud accounts).",
+                            text = "Portable Room-persisted routing profiles, PDF guides, and tool permissions (zero cloud accounts).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    com.example.ui.everyday.PersonaCatalogControlsBar(
+                        searchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
+                        selectedCategory = selectedCategory,
+                        onSelectCategory = { selectedCategory = it },
+                        showSpicy18Plus = showSpicy18Plus,
+                        onToggleSpicy18Plus = { showSpicy18Plus = it },
+                    )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -153,7 +176,7 @@ fun PersonasScreen(
                 }
             }
 
-            items(personas, key = { it.id }) { persona ->
+            items(visiblePersonas, key = { it.id }) { persona ->
                 val linkedModel = persona.modelId?.let { modelsById[it] }
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -316,6 +339,13 @@ fun PersonasScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                        com.example.ui.everyday.PersonaCatalogInlineExtras(
+                            persona = persona,
+                            onClonePersona = onClonePersona,
+                            onOpenKnowledge = onOpenPersonaKnowledge,
+                            onUpdateTone = onUpdatePersonaTone,
+                            onToggleBoundTool = onTogglePersonaTool,
                         )
                     }
                 }

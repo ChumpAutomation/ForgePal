@@ -40,6 +40,9 @@ sealed interface ForgePalRoute {
 
     @Serializable
     data object Audit : ForgePalRoute
+
+    @Serializable
+    data object ToolBindings : ForgePalRoute
 }
 
 enum class ForgePalTopLevelTab(

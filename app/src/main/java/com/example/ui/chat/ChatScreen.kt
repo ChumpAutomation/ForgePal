@@ -114,6 +114,9 @@ data class ChatUiState(
     val lastError: String? = null,
     val lastFailedPrompt: String? = null,
     val isLowMemoryWarning: Boolean = false,
+    val lastCitations: List<com.example.core.knowledge.CitationSource> = emptyList(),
+    val isCheckingOutsideSources: Boolean = false,
+    val pendingToolPreview: com.example.core.tools.ToolActionPreview? = null,
 ) {
     companion object {
         const val DEFAULT_SESSION_ID = "default-chat-session"
@@ -143,6 +146,15 @@ fun ChatScreen(
     onSwitchCloudEscalate: () -> Unit = {},
     isLocalNativeAvailable: Boolean = true,
     onNotify: (String) -> Unit,
+    experienceMode: com.example.ui.everyday.AppExperienceMode? = null,
+    recentQuickNotes: List<com.example.data.local.entity.QuickNoteEntity> = emptyList(),
+    onSwitchExperienceMode: (com.example.ui.everyday.AppExperienceMode) -> Unit = {},
+    onOpenTheForge: () -> Unit = {},
+    onCancelOutsideFetch: () -> Unit = {},
+    onConfirmToolAction: (com.example.core.tools.ToolActionPreview, Map<String, String>) -> Unit = { _, _ -> },
+    onCancelToolAction: () -> Unit = {},
+    prefillPrompt: String? = null,
+    onPrefillConsumed: () -> Unit = {},
 ) {
     val activePersona = remember(personas, chatState.activePersonaId) {
         personas.firstOrNull { it.id == chatState.activePersonaId } ?: personas.firstOrNull()
@@ -157,6 +169,12 @@ fun ChatScreen(
     }
 
     var draft by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(prefillPrompt) {
+        if (!prefillPrompt.isNullOrBlank()) {
+            draft = prefillPrompt
+            onPrefillConsumed()
+        }
+    }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -259,6 +277,19 @@ fun ChatScreen(
             onOpenProviders = onOpenProviders,
         )
 
+        // Optional Everyday / Builder Pro mode strip
+        if (experienceMode != null) {
+            com.example.ui.everyday.EverydayModeStrip(
+                mode = experienceMode,
+                quickNotesCount = recentQuickNotes.size,
+                onSwitchMode = onSwitchExperienceMode,
+                onOpenTheForge = onOpenTheForge,
+                onPickStarterPrompt = { prompt -> draft = prompt },
+                showStarterChips = !hasMessagesOrStream,
+                recentNotes = recentQuickNotes,
+            )
+        }
+
         // Low-memory pressure warning banner
         if (chatState.isLowMemoryWarning || hardwareProfile?.isLowMemory == true) {
             LowMemoryBanner(hardwareProfile = hardwareProfile)
@@ -337,6 +368,24 @@ fun ChatScreen(
                     }
                 }
             }
+        }
+
+        // Citation chips & cancellable outside lookup indicator
+        com.example.ui.everyday.ChatCitationChips(
+            citations = chatState.lastCitations,
+            isCheckingOutsideSources = chatState.isCheckingOutsideSources,
+            onCancelOutsideFetch = onCancelOutsideFetch,
+            modifier = Modifier.widthIn(max = 760.dp),
+        )
+
+        // Single-tap editable confirmation card for external intents / webhooks
+        chatState.pendingToolPreview?.let { preview ->
+            com.example.ui.everyday.ToolActionConfirmationCard(
+                preview = preview,
+                onConfirm = { edited -> onConfirmToolAction(preview, edited) },
+                onCancel = onCancelToolAction,
+                modifier = Modifier.widthIn(max = 760.dp),
+            )
         }
 
         // Error banner with contextual recovery actions

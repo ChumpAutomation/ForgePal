@@ -60,6 +60,45 @@ class AppContainer(context: Context) {
         get() = selectionPrefs.getString(KEY_LAST_PROVIDER, null)?.takeIf { it.isNotBlank() }
         set(value) { selectionPrefs.edit().putString(KEY_LAST_PROVIDER, value).apply() }
 
+    var experienceMode: String
+        get() = selectionPrefs.getString(KEY_EXPERIENCE_MODE, "EVERYDAY") ?: "EVERYDAY"
+        set(value) { selectionPrefs.edit().putString(KEY_EXPERIENCE_MODE, value).apply() }
+
+    var starterOnboardingDismissed: Boolean
+        get() = selectionPrefs.getBoolean(KEY_STARTER_ONBOARDING_DISMISSED, false)
+        set(value) { selectionPrefs.edit().putBoolean(KEY_STARTER_ONBOARDING_DISMISSED, value).apply() }
+
+    val personaKnowledgeDao = database.personaKnowledgeDao()
+    val personaCatalogRepository = com.example.data.repository.PersonaCatalogRepository(
+        context = appContext,
+        personaDao = database.personaDao(),
+    )
+    val personaContextRetriever = com.example.core.knowledge.PersonaContextRetriever(
+        knowledgeDao = personaKnowledgeDao,
+    )
+    val outsideInfoFetcher = com.example.core.knowledge.OutsideInfoFetcher()
+    val toolBindingRegistry = com.example.core.tools.ToolBindingRegistry()
+    val androidAppBridge = com.example.core.tools.AndroidAppBridge(
+        context = appContext,
+        knowledgeDao = personaKnowledgeDao,
+        registry = toolBindingRegistry,
+    )
+
+    /**
+     * Reads ForgeIsolatedStore's Air-Gap / Hybrid state without eagerly initializing
+     * EncryptedSharedPreferences or TheForgeModule on startup.
+     */
+    fun isGlobalAirGapActive(): Boolean {
+        val gatePrefs = appContext.getSharedPreferences(
+            com.chumpautomation.forgepal.theforge.data.ForgeIsolatedStore.GATE_PREFS_NAME,
+            Context.MODE_PRIVATE,
+        )
+        val enabled = gatePrefs.getBoolean("is_enabled", false)
+        val version = gatePrefs.getInt("disclaimer_accepted_version", 0)
+        val provider = gatePrefs.getString("active_provider", "LOCAL_ONLY") ?: "LOCAL_ONLY"
+        return !(enabled && version >= 1 && provider != "LOCAL_ONLY")
+    }
+
     val providerRouter = com.example.core.inference.ModelProviderRouter(
         localEngine = localLlamaEngine,
         cloudEngine = cloudEngine,
@@ -159,6 +198,8 @@ class AppContainer(context: Context) {
         private const val KEY_LAST_LOCAL_MODEL_ID = "last_used_local_model_id"
         private const val KEY_LAST_CLOUD_PROFILE_ID = "last_used_cloud_profile_id"
         private const val KEY_LAST_PROVIDER = "last_used_provider"
+        private const val KEY_EXPERIENCE_MODE = "experience_mode"
+        private const val KEY_STARTER_ONBOARDING_DISMISSED = "starter_onboarding_dismissed"
     }
 }
 
@@ -184,6 +225,7 @@ class ForgePalApp : Application() {
         appScope.launch {
             initialized.modelCatalogRepository.ensureDefaultCatalogSeeded()
             initialized.personaRepository.ensureDefaultPersonasSeeded()
+            initialized.personaCatalogRepository.ensureCatalogSeeded()
             initialized.policyRuleRepository.ensureDefaultRulesSeeded()
         }
     }

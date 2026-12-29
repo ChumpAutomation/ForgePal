@@ -159,7 +159,18 @@ class ForgePalViewModel(
     private val onLastUsedModelChanged: ((provider: InferenceProvider, localModelId: String?, cloudProfileId: String?) -> Unit)? = null,
     private val gitHubCredentialStore: GitHubCredentialStore? = null,
     private val gitHubPushClient: GitHubPushClient? = null,
+    private val personaCatalogRepository: com.example.data.repository.PersonaCatalogRepository? = null,
+    private val personaKnowledgeDao: com.example.data.local.dao.PersonaKnowledgeDao? = null,
+    private val personaContextRetriever: com.example.core.knowledge.PersonaContextRetriever? = null,
+    private val outsideInfoFetcher: com.example.core.knowledge.OutsideInfoFetcher? = null,
+    private val toolBindingRegistry: com.example.core.tools.ToolBindingRegistry? = null,
+    private val androidAppBridge: com.example.core.tools.AndroidAppBridge? = null,
+    private val isGlobalAirGapActiveProvider: () -> Boolean = { true },
 ) : ViewModel() {
+
+    val quickNotesFlow = personaKnowledgeDao?.observeQuickNotes()
+    val allToolBindingsFlow = personaKnowledgeDao?.observeAllBindings()
+    private var outsideFetchJob: Job? = null
 
     private val _gitHubConfig = MutableStateFlow(gitHubCredentialStore?.config?.value ?: GitHubPushConfig())
     val gitHubConfig: StateFlow<GitHubPushConfig> = _gitHubConfig.asStateFlow()
@@ -1203,6 +1214,7 @@ class ForgePalViewModel(
         }
 
         chatStreamJob?.cancel()
+        outsideFetchJob?.cancel()
         chatStreamJob = viewModelScope.launch {
             chatRepository.createOrUpdateSession(
                 ChatSessionEntity(id = sessionId, title = clean.take(40), personaId = persona.id),
@@ -1220,8 +1232,63 @@ class ForgePalViewModel(
                     streamingBuffer = "",
                     lastError = null,
                     lastFailedPrompt = null,
+                    lastCitations = emptyList(),
+                    isCheckingOutsideSources = false,
+                    pendingToolPreview = null,
                 )
             }
+
+            // Retrieve passive local PDF passages + optional Air-Gap-gated outside lookup
+            val localRetrieval = personaContextRetriever?.let { retriever ->
+                runCatching { retriever.retrieve(personaId = persona.id, userQuery = clean) }.getOrNull()
+            }
+            val gatheredCitations = mutableListOf<com.example.core.knowledge.CitationSource>()
+            localRetrieval?.citations?.let(gatheredCitations::addAll)
+
+            val globalAirGap = isGlobalAirGapActiveProvider()
+            val canOutside = outsideInfoFetcher != null &&
+                com.example.core.knowledge.OutsideInfoFetcher.canFetchOutside(
+                    persona = persona,
+                    isGlobalAirGapActive = globalAirGap,
+                    localHasStrongMatch = localRetrieval?.hasStrongMatch == true,
+                )
+            if (canOutside && outsideInfoFetcher != null) {
+                chatTransientFlow.update { it.copy(isCheckingOutsideSources = true) }
+                val job = launch {
+                    val webHits = runCatching {
+                        outsideInfoFetcher.fetchIfAllowed(
+                            persona = persona,
+                            userQuery = clean,
+                            isGlobalAirGapActive = globalAirGap,
+                            localHasStrongMatch = localRetrieval?.hasStrongMatch == true,
+                        )
+                    }.getOrDefault(emptyList())
+                    gatheredCitations.addAll(webHits)
+                }
+                outsideFetchJob = job
+                runCatching { job.join() }
+                outsideFetchJob = null
+                chatTransientFlow.update { it.copy(isCheckingOutsideSources = false) }
+            }
+
+            if (gatheredCitations.isNotEmpty()) {
+                chatTransientFlow.update { it.copy(lastCitations = gatheredCitations.toList()) }
+            }
+
+            val customBindings = runCatching {
+                personaKnowledgeDao?.getBindingsForPersona(persona.id).orEmpty()
+            }.getOrDefault(emptyList())
+            val enabledBuiltInTools = com.example.data.repository.PersonaCatalogRepository.parseBoundToolIds(persona.boundToolsJson)
+            val bridgeToolHint = com.example.core.tools.ToolBindingRegistry.buildToolsPromptHint(
+                enabledToolIds = enabledBuiltInTools,
+                customBindings = customBindings,
+            )
+            val passiveContextBlock = com.example.core.knowledge.PersonaContextRetriever.formatPassiveContextBlock(gatheredCitations)
+            val enrichedSystemPrompt = listOf(
+                effectiveSystemPrompt.trim(),
+                bridgeToolHint,
+                passiveContextBlock,
+            ).filter { it.isNotBlank() }.joinToString("\n\n")
 
             val buffer = StringBuilder()
             val startMs = System.currentTimeMillis()
@@ -1239,7 +1306,7 @@ class ForgePalViewModel(
                     persona = persona,
                     request = InferenceRequest(
                         prompt = clean,
-                        systemPrompt = effectiveSystemPrompt,
+                        systemPrompt = enrichedSystemPrompt,
                         history = historyTurns,
                         toolsJsonSchema = toolsSchema,
                         temperature = persona.temperature,
@@ -1382,16 +1449,126 @@ class ForgePalViewModel(
                         ),
                     )
                 }
+                // Parse optional small-model tool proposals into a confirmation card (NEVER execute silently)
+                val parsedProposal = if (androidAppBridge != null && finalContent.isNotEmpty()) {
+                    com.example.core.tools.ToolCallParser.parse(finalContent)
+                        .firstNotNullOfOrNull { call -> androidAppBridge.buildPreview(call, customBindings) }
+                } else {
+                    null
+                }
                 chatTransientFlow.update {
                     it.copy(
                         isStreaming = false,
+                        isCheckingOutsideSources = false,
                         streamingBuffer = "",
                         lastError = errorMessage,
                         lastFailedPrompt = if (errorMessage != null) clean else null,
+                        pendingToolPreview = parsedProposal,
                     )
                 }
                 refreshTelemetry()
             }
+        }
+    }
+
+    fun cancelOutsideFetch() {
+        outsideFetchJob?.cancel()
+        outsideFetchJob = null
+        chatTransientFlow.update { it.copy(isCheckingOutsideSources = false) }
+    }
+
+    fun confirmPendingToolAction(
+        preview: com.example.core.tools.ToolActionPreview,
+        editedFields: Map<String, String>,
+    ) {
+        val bridge = androidAppBridge ?: return
+        val persona = resolveActivePersona()
+        chatTransientFlow.update { it.copy(pendingToolPreview = null) }
+        viewModelScope.launch {
+            val binding = preview.bindingId?.let { id ->
+                runCatching {
+                    personaKnowledgeDao?.getBindingsForPersona(persona.id)?.firstOrNull { it.bindingId == id }
+                }.getOrNull()
+            }
+            val result = bridge.executeConfirmedAction(
+                preview = preview,
+                editedFields = editedFields,
+                persona = persona,
+                isGlobalAirGapActive = isGlobalAirGapActiveProvider(),
+                customBinding = binding,
+            )
+            when (result) {
+                is com.example.core.tools.ToolBridgeExecutionResult.Success -> _messages.emit(result.message)
+                is com.example.core.tools.ToolBridgeExecutionResult.Blocked -> _messages.emit(result.reason)
+                is com.example.core.tools.ToolBridgeExecutionResult.Error -> _messages.emit(result.message)
+            }
+        }
+    }
+
+    fun dismissPendingToolAction() {
+        chatTransientFlow.update { it.copy(pendingToolPreview = null) }
+    }
+
+    fun clonePersona(source: PersonaEntity) {
+        viewModelScope.launch {
+            val cloned = personaCatalogRepository?.clonePersona(source) ?: return@launch
+            _messages.emit("Cloned '${cloned.name}'.")
+        }
+    }
+
+    fun updatePersonaTone(persona: PersonaEntity, sarcasm: Float, verbosity: Float, chaos: Float) {
+        viewModelScope.launch {
+            personaCatalogRepository?.updateToneSliders(persona.id, sarcasm, verbosity, chaos)
+        }
+    }
+
+    fun updatePersonaOutsideFetch(personaId: String, allow: Boolean, mode: String) {
+        viewModelScope.launch {
+            personaCatalogRepository?.updateOutsideFetchConfig(personaId, allow, mode)
+        }
+    }
+
+    fun togglePersonaBoundTool(persona: PersonaEntity, toolId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val current = com.example.data.repository.PersonaCatalogRepository.parseBoundToolIds(persona.boundToolsJson).toMutableSet()
+            if (enabled) current.add(toolId) else current.remove(toolId)
+            personaCatalogRepository?.updateBoundTools(persona.id, current.toList())
+        }
+    }
+
+    fun observeDocumentsForPersona(personaId: String) =
+        personaKnowledgeDao?.observeDocumentsForPersona(personaId)
+
+    fun deletePersonaDocument(doc: com.example.data.local.entity.PersonaDocumentEntity) {
+        val dao = personaKnowledgeDao ?: return
+        viewModelScope.launch {
+            com.example.core.knowledge.PdfIngestionWorker.deleteDocumentAndFiles(dao, doc.docId)
+            _messages.emit("Deleted '${doc.displayName}'.")
+        }
+    }
+
+    fun addCustomToolBinding(
+        binding: com.example.data.local.entity.PersonaToolBindingEntity,
+        rawHeaderName: String,
+        rawHeaderValue: String,
+    ) {
+        val dao = personaKnowledgeDao ?: return
+        viewModelScope.launch {
+            val encrypted = if (rawHeaderName.isNotBlank() && rawHeaderValue.isNotBlank() && toolBindingRegistry != null) {
+                toolBindingRegistry.encryptHeadersMap(mapOf(rawHeaderName to rawHeaderValue))
+            } else {
+                ""
+            }
+            dao.upsertBinding(binding.copy(encryptedHeadersJson = encrypted))
+            _messages.emit("Saved tool binding '${binding.displayName}'.")
+        }
+    }
+
+    fun deleteCustomToolBinding(binding: com.example.data.local.entity.PersonaToolBindingEntity) {
+        val dao = personaKnowledgeDao ?: return
+        viewModelScope.launch {
+            dao.deleteBindingById(binding.bindingId)
+            _messages.emit("Deleted tool binding '${binding.displayName}'.")
         }
     }
 
@@ -1718,6 +1895,13 @@ class ForgePalViewModel(
                 },
                 gitHubCredentialStore = container.gitHubCredentialStore,
                 gitHubPushClient = container.gitHubPushClient,
+                personaCatalogRepository = container.personaCatalogRepository,
+                personaKnowledgeDao = container.personaKnowledgeDao,
+                personaContextRetriever = container.personaContextRetriever,
+                outsideInfoFetcher = container.outsideInfoFetcher,
+                toolBindingRegistry = container.toolBindingRegistry,
+                androidAppBridge = container.androidAppBridge,
+                isGlobalAirGapActiveProvider = { container.isGlobalAirGapActive() },
             ) as T
         }
     }
